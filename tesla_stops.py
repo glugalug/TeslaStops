@@ -22,7 +22,8 @@ import struct
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from bisect import bisect_left
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
@@ -51,6 +52,7 @@ class Telemetry:
     lon: Optional[float] = None
     heading: Optional[float] = None  # degrees clockwise from north
     approx: bool = False             # position came from event.json
+    sei: Optional[tuple] = field(default=None, compare=False)   # (path, offset, size) of the NAL
 
 
 def _varint(buf, pos):
@@ -178,12 +180,12 @@ def read_video(path: Path) -> VideoInfo:
     """Read frame times and per-frame telemetry without decoding any video."""
     try:
         with open(path, "rb", buffering=4096) as fp:
-            return _read_video(fp, path.stat().st_size)
+            return _read_video(fp, path.stat().st_size, str(path))
     except (struct.error, IndexError, ZeroDivisionError, TypeError) as e:
         raise ClipError("damaged MP4 (%s)" % e) from e
 
 
-def _read_video(fp, file_size) -> VideoInfo:
+def _read_video(fp, file_size, name) -> VideoInfo:
     moov = _read_moov(fp, file_size)
     root = (0, len(moov))
 
@@ -262,14 +264,14 @@ def _read_video(fp, file_size) -> VideoInfo:
     t = dts[n] if n < len(dts) else t
     frames = []
     for i in range(n):
-        frames.append((dts[i] + shift[i], _frame_telemetry(fp, offsets[i], sizes[i], len_size)))
+        frames.append((dts[i] + shift[i], _frame_telemetry(fp, offsets[i], sizes[i], len_size, name)))
     frames.sort(key=lambda fr: fr[0])
     first = frames[0][0]
     pts = [(p - first) / timescale for p, _ in frames]
     return VideoInfo(width, height, created, pts, t / timescale, [m for _, m in frames])
 
 
-def _frame_telemetry(fp, offset, size, len_size):
+def _frame_telemetry(fp, offset, size, len_size, name):
     """Walk the NAL units ahead of the picture data in one frame, looking for Tesla's SEI."""
     end = offset + size
     while offset + len_size + 2 <= end:
@@ -284,7 +286,7 @@ def _frame_telemetry(fp, offset, size, len_size):
         if kind == 6 and head[len_size + 1] == 5 and nal_size <= 4096:
             meta = parse_sei_nal(head[len_size:] + fp.read(nal_size - 2))
             if meta:
-                return meta
+                return replace(meta, sei=(name, offset + len_size, nal_size))
         offset += len_size + nal_size
     return None
 
@@ -570,8 +572,11 @@ def zone_text(offset: Optional[timedelta]) -> str:
     return "  UTC%s%d%s" % ("-" if minutes < 0 else "+", h, ":%02d" % m if m else "")
 
 
-def make_ass(seg: Segment, width: int, height: int) -> str:
-    """Subtitle script whose text refreshes once per wall-clock second."""
+def make_ass(seg: Segment, width: int, height: int, box=None) -> str:
+    """Subtitle script whose text refreshes once per wall-clock second.
+
+    box = (x, y, w, h) puts the text in the bottom-left of that part of the frame instead.
+    """
     def stamp(t):
         cs = max(0, round(t * 100))
         return "%d:%02d:%02d.%02d" % (cs // 360000, cs // 6000 % 60, cs // 100 % 60, cs % 100)
@@ -590,8 +595,10 @@ def make_ass(seg: Segment, width: int, height: int) -> str:
         events.append((start, r"\N".join((
             second.strftime("%Y-%m-%d  %H:%M:%S") + zone_text(clip.offset),
             location_text(m), heading_text(m)))))
-    size = max(14, round(height * 0.03))
+    bx, by, bw, bh = box or (0, 0, width, height)
+    size = max(14, round(bh * 0.03))
     pad, margin = round(size * 0.4), round(size * 0.9)
+    left, bottom = bx + margin, height - (by + bh) + margin
     lines = [
         "[Script Info]", "ScriptType: v4.00+", "WrapStyle: 2", "ScaledBorderAndShadow: yes",
         "PlayResX: %d" % width, "PlayResY: %d" % height, "",
@@ -600,7 +607,7 @@ def make_ass(seg: Segment, width: int, height: int) -> str:
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         "Style: D,Arial,%d,&H00FFFFFF,&H00FFFFFF,&H00000000,&H70000000,-1,0,0,0,100,100,0,0,"
-        "4,0,%d,1,%d,%d,%d,1" % (size, pad, margin, margin, margin), "",
+        "4,0,%d,1,%d,%d,%d,1" % (size, pad, left, margin, bottom), "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
     ends = [e[0] for e in events[1:]] + [seg.seconds + 1]
@@ -650,12 +657,6 @@ def pick_encoder(ffmpeg, wanted, quality, width, height) -> str:
     return "libx264"
 
 
-def frame_rate(clips: List[Clip]) -> float:
-    rates = sorted((len(c.info.pts) - 1) / c.info.pts[-1] for c in clips if len(c.info.pts) > 1)
-    rate = rates[len(rates) // 2] if rates else 30.0
-    return float(round(rate)) if abs(rate - round(rate)) < 0.005 * rate else round(rate, 3)
-
-
 def run_ffmpeg(cmd, cwd):
     done = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace")
     if done.returncode:
@@ -669,10 +670,9 @@ def render(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None:
     if max_height and height > max_height:
         width, height = width * max_height / height, max_height
     width, height = round(width / 2) * 2, round(height / 2) * 2
-    fps = frame_rate(clips)
     encoder = pick_encoder(ffmpeg, encoder, quality, width, height)
     total, done = sum(s.seconds for s in segments), 0.0
-    print("Encoding %dx%d at %g fps with %s" % (width, height, fps, encoder))
+    print("Encoding %dx%d with %s" % (width, height, encoder))
 
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".tesla_stops_", dir=out.parent) as tmp:
@@ -692,14 +692,17 @@ def render(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None:
             if (info.width, info.height) != (width, height):
                 chain += ["scale=%d:%d:force_original_aspect_ratio=decrease" % (width, height),
                           "pad=%d:%d:(ow-iw)/2:(oh-ih)/2" % (width, height)]
-            chain += ["setsar=1", "ass=overlay.ass", "fps=%g" % fps, "format=yuv420p"]
+            # every source frame is kept with its own timing (the cameras' frame rate varies),
+            # so each output frame can carry its source frame's telemetry
+            chain += ["setsar=1", "ass=overlay.ass", "format=yuv420p"]
             name = "%06d.mp4" % n
             run_ffmpeg([ffmpeg, "-v", "error", "-nostdin", "-y",
                         "-ss", "%.6f" % start, "-t", "%.6f" % (length + 0.5),
                         "-i", str(seg.clip.path.resolve()),
-                        "-map", "0:v:0", "-vf", ",".join(chain)]
+                        "-map", "0:v:0", "-vf", ",".join(chain), "-fps_mode", "passthrough"]
                        + encoder_args(encoder, quality)
                        + ["-video_track_timescale", "90000", name], tmp)
+            copy_telemetry(Path(tmp, name), seg)
             names.append(name)
             done += seg.seconds
             print("\r  %3d%%  segment %d of %d" % (100 * done / total, n + 1, len(segments)),
@@ -709,6 +712,296 @@ def render(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None:
         run_ffmpeg([ffmpeg, "-v", "error", "-nostdin", "-y", "-f", "concat", "-i", "list.txt",
                     "-c", "copy", "-movflags", "+faststart", "joined.mp4"], tmp)
         os.replace(Path(tmp, "joined.mp4"), out)
+
+
+# 3 x 2 grid as seen from the driver's seat: (camera, column, row)
+TILES = (("left_pillar", 0, 0), ("front", 1, 0), ("right_pillar", 2, 0),
+         ("left_repeater", 0, 1), ("back", 1, 1), ("right_repeater", 2, 1))
+MAX_H264_WIDTH = 4096       # GPU H.264 encoders stop here
+
+
+def speed_curve(info: VideoInfo):
+    pts = [t for t, m in zip(info.pts, info.telemetry) if m and math.isfinite(m.speed)]
+    return pts, [m.speed for m in info.telemetry if m and math.isfinite(m.speed)]
+
+
+def camera_offset(ref: VideoInfo, other: VideoInfo) -> Optional[float]:
+    """How far other's clock runs from ref's, found by lining up their vehicle-speed readings.
+
+    Every camera records the same speed, but cameras start recording at different moments (the
+    rear cameras run about 0.28 s behind the front). A frame at ref time t matches other's frame
+    at t + offset. None when the car didn't change speed enough to tell.
+    """
+    rt, rv = speed_curve(ref)
+    ot, ov = speed_curve(other)
+    if len(rt) < 72 or len(ot) < 72 or max(rv) - min(rv) < 0.5 or max(ov) - min(ov) < 0.5:
+        return None
+
+    def at(t):
+        k = bisect_left(ot, t)
+        if k == 0 or k == len(ot):
+            return None
+        a, b = ot[k - 1], ot[k]
+        return ov[k - 1] + (ov[k] - ov[k - 1]) * (t - a) / (b - a) if b > a else ov[k]
+
+    samples = list(zip(rt[::4], rv[::4]))
+
+    def error(d):
+        diffs = [abs(v - w) for t, v in samples if (w := at(t + d)) is not None]
+        return sum(diffs) / len(diffs) if len(diffs) > len(samples) // 2 else float("inf")
+
+    best = min((error(k / 100), k / 100) for k in range(-100, 101))
+    best = min((error(best[1] + k / 1000), best[1] + k / 1000) for k in range(-10, 11))
+    return best[1] if best[0] < 0.05 else None
+
+
+class Siblings:
+    """The other cameras' clips for the same minutes as the front-camera clips."""
+
+    def __init__(self):
+        self.cache = {}
+
+    def path(self, clip: Clip, camera: str) -> Optional[Path]:
+        stem = CLIP_RE.fullmatch(clip.path.name)[1]
+        p = clip.path.with_name("%s-%s.mp4" % (stem, camera))
+        return p if p.exists() else None
+
+    def info(self, clip: Clip, camera: str) -> Optional[VideoInfo]:
+        key = (id(clip), camera)
+        if key not in self.cache:
+            p = self.path(clip, camera)
+            try:
+                self.cache[key] = read_video(p) if p else None
+            except (ClipError, OSError):
+                self.cache[key] = None
+        return self.cache[key]
+
+
+def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None:
+    """One video with all six cameras in a grid, timed and tagged by the front camera."""
+    segments = [s for stop in stops for s in stop]
+    sib = Siblings()
+
+    # each camera's clock offset, per minute; minutes where the car sat still borrow one
+    offsets, found = {}, {c: [] for c, _, _ in TILES}
+    for seg in segments:
+        for camera, _, _ in TILES:
+            other = None if camera == "front" else sib.info(seg.clip, camera)
+            d = 0.0 if camera == "front" else other and camera_offset(seg.clip.info, other)
+            offsets[(id(seg.clip), camera)] = d
+            if d is not None:
+                found[camera].append((seg.clip.utc, d))
+    for seg in segments:
+        for camera, _, _ in TILES:
+            if offsets[(id(seg.clip), camera)] is None:
+                near = sorted(found[camera], key=lambda f: abs((f[0] - seg.clip.utc).total_seconds()))
+                offsets[(id(seg.clip), camera)] = near[0][1] if near else 0.0
+    for camera, _, _ in TILES[:]:
+        if camera != "front" and not found[camera]:
+            print("note: couldn't measure the %s camera's timing (the car never changed speed); "
+                  "it may be up to 0.3 s out" % camera)
+
+    sizes = [(i.width, i.height) for seg in segments for c, _, _ in TILES
+             if c != "front" and (i := sib.info(seg.clip, c))]
+    tw, th = min(sizes, key=lambda d: d[0] * d[1]) if sizes else (
+        segments[0].clip.info.width, segments[0].clip.info.height)
+    if max_height and th > max_height:
+        tw, th = tw * max_height / th, max_height
+    if encoder != "libx264" and 3 * tw > MAX_H264_WIDTH:
+        tw, th = MAX_H264_WIDTH / 3, th * MAX_H264_WIDTH / 3 / tw
+    tw, th = int(tw) // 2 * 2, int(th) // 2 * 2
+    width, height = 3 * tw, 2 * th
+    encoder = pick_encoder(ffmpeg, encoder, quality, width, height)
+    total, done = sum(s.seconds for s in segments), 0.0
+    print("Encoding %dx%d (six %dx%d tiles) with %s" % (width, height, tw, th, encoder))
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".tesla_stops_", dir=out.parent) as tmp:
+        names = []
+        for n, seg in enumerate(segments):
+            info = seg.clip.info
+            start = (info.pts[seg.first - 1] + info.pts[seg.first]) / 2 if seg.first else 0.0
+            after = seg.last + 1
+            end = ((info.pts[seg.last] + info.pts[after]) / 2 if after < len(info.pts)
+                   else info.duration + 1)
+            length = end - info.pts[seg.first]
+            Path(tmp, "overlay.ass").write_text(
+                make_ass(seg, width, height, (tw, 0, tw, th)), "utf-8")
+
+            inputs, graph = [], []
+
+            def add_input(path, at, dur):
+                inputs.extend(["-ss", "%.6f" % max(0.0, at), "-t", "%.6f" % (dur + 0.5),
+                               "-i", str(path.resolve())])
+                return len(inputs) // 6 - 1
+
+            fit = ("scale=%d:%d:force_original_aspect_ratio=decrease,"
+                   "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1" % (tw, th, tw, th))
+            k = add_input(seg.clip.path, start, length)
+            graph.append("[%d:v]setpts=PTS-STARTPTS,trim=end=%.6f,%s,pad=%d:%d:%d:0[base0]"
+                         % (k, length, fit, width, height, tw))
+            layer = 0
+            for camera, col, row in TILES:
+                if camera == "front":
+                    continue
+                path = sib.path(seg.clip, camera)
+                if not path or not sib.info(seg.clip, camera):
+                    continue                      # no recording for this camera: black tile
+                # A camera that starts its file later than the front didn't record the moment
+                # between files at all, so its first picture is held until it catches up.
+                at = start + offsets[(id(seg.clip), camera)]
+                delay = max(0.0, -at)
+                j = add_input(path, max(0.0, at), length - delay)
+                tile = "t%d" % layer
+                # the end is held too if the file ends early; the front camera alone decides
+                # where the output ends, so every output frame is a front-camera frame
+                graph.append("[%d:v]setpts=PTS-STARTPTS,trim=duration=%.6f,%s,"
+                             "tpad=start_mode=clone:start_duration=%.6f:"
+                             "stop_mode=clone:stop_duration=5[%s]"
+                             % (j, length - delay + 0.05, fit, delay, tile))
+                graph.append("[base%d][%s]overlay=%d:%d:shortest=1[base%d]"
+                             % (layer, tile, col * tw, row * th, layer + 1))
+                layer += 1
+            graph.append("[base%d]ass=overlay.ass,format=yuv420p[out]" % layer)
+            name = "%06d.mp4" % n
+            run_ffmpeg([ffmpeg, "-v", "error", "-nostdin", "-y"] + inputs
+                       + ["-filter_complex", ";".join(graph), "-map", "[out]",
+                          "-fps_mode", "passthrough"]
+                       + encoder_args(encoder, quality)
+                       + ["-video_track_timescale", "90000", name], tmp)
+            copy_telemetry(Path(tmp, name), seg)
+            names.append(name)
+            done += seg.seconds
+            print("\r  %3d%%  segment %d of %d" % (100 * done / total, n + 1, len(segments)),
+                  end="", flush=True)
+        print("\nJoining...")
+        Path(tmp, "list.txt").write_text("".join("file '%s'\n" % n for n in names), "ascii")
+        run_ffmpeg([ffmpeg, "-v", "error", "-nostdin", "-y", "-f", "concat", "-i", "list.txt",
+                    "-c", "copy", "-movflags", "+faststart", "joined.mp4"], tmp)
+        os.replace(Path(tmp, "joined.mp4"), out)
+
+
+def copy_telemetry(path: Path, seg: Segment) -> None:
+    """Put each source frame's Tesla SEI message into the matching frame of an encoded segment.
+
+    The NAL units are copied byte for byte, so the output reads like a Tesla clip: every field
+    (speed, gear, GPS, steering, pedals, acceleration, frame_seq_no...) is kept. Frames that had
+    no telemetry in the source get none.
+    """
+    data = path.read_bytes()
+    top = {kind: (a, b) for kind, a, b in _boxes(data, 0, len(data))}
+    if b"moov" not in top or b"mdat" not in top:
+        raise RuntimeError("unexpected MP4 layout from ffmpeg")
+    stbl = _child(data, top[b"moov"], b"trak", b"mdia", b"minf", b"stbl")
+    a, _ = _child(data, top[b"moov"], b"trak", b"mdia", b"mdhd")
+    timescale = struct.unpack_from(">I", data, a + (20 if data[a] == 1 else 12))[0]
+    stsd = _child(data, stbl, b"stsd")
+    _, a, b = next(_boxes(data, stsd[0] + 8, stsd[1]))
+    len_size = (data[_child(data, (a + 78, b), b"avcC")[0] + 4] & 3) + 1
+
+    def table(name, fmt):
+        span = _child(data, stbl, name)
+        if not span:
+            return None, []
+        n = struct.unpack_from(">I", data, span[0] + 4)[0]
+        step = struct.calcsize(fmt)
+        return span[0] + 8, [struct.unpack_from(fmt, data, span[0] + 8 + i * step)
+                             for i in range(n)]
+
+    a, _ = _child(data, stbl, b"stsz")
+    fixed, count = struct.unpack_from(">II", data, a + 4)
+    if fixed:
+        raise RuntimeError("unexpected MP4 layout from ffmpeg (fixed sample size)")
+    stsz_at = a + 12
+    sizes = list(struct.unpack_from(">%dI" % count, data, stsz_at))
+    co_at, co = table(b"stco", ">I")
+    co_fmt = ">I"
+    if not co:
+        co_at, co = table(b"co64", ">Q")
+        co_fmt = ">Q"
+    chunks = [c[0] for c in co]
+    stsc = table(b"stsc", ">III")[1]
+    dts, t = [], 0
+    for n, delta in table(b"stts", ">II")[1]:
+        for _ in range(n):
+            dts.append(t)
+            t += delta
+    shift = [o for n, o in table(b"ctts", ">Ii")[1] for _ in range(n)] or [0] * count
+
+    offsets, first_of_chunk, si = [], [], 0
+    for ci, chunk in enumerate(chunks, 1):
+        while si + 1 < len(stsc) and stsc[si + 1][0] <= ci:
+            si += 1
+        first_of_chunk.append(len(offsets))
+        pos = chunk
+        for _ in range(stsc[si][1]):
+            offsets.append(pos)
+            pos += sizes[len(offsets) - 1]
+
+    # output frame -> source frame, by time
+    src = seg.clip.info
+    times = [src.pts[i] for i in range(seg.first, seg.last + 1)]
+    zero = min(d + s for d, s in zip(dts, shift))
+    files, extra = {}, []
+    try:
+        for i in range(count):
+            want = times[0] + (dts[i] + shift[i] - zero) / timescale
+            k = bisect_left(times, want)
+            if k == len(times) or (k and want - times[k - 1] < times[k] - want):
+                k -= 1
+            meta = src.telemetry[seg.first + k]
+            if meta is None or meta.sei is None:
+                extra.append(b"")
+                continue
+            name, at, size = meta.sei
+            if name not in files:
+                files[name] = open(name, "rb")
+            files[name].seek(at)
+            extra.append(size.to_bytes(len_size, "big") + files[name].read(size))
+    finally:
+        for fp in files.values():
+            fp.close()
+
+    # rebuild mdat with the SEI placed ahead of each frame's picture data
+    mdat_a, mdat_b = top[b"mdat"]
+    body, pos, new_offsets = bytearray(), mdat_a, [0] * count
+    for i in sorted(range(count), key=lambda i: offsets[i]):
+        body += data[pos:offsets[i]]
+        new_offsets[i] = mdat_a + len(body)
+        end = offsets[i] + sizes[i]
+        sample = data[offsets[i]:end]
+        if extra[i]:
+            p = 0
+            while p + len_size < len(sample) and not 1 <= sample[p + len_size] & 0x1F <= 5:
+                p += len_size + int.from_bytes(sample[p:p + len_size], "big")
+            sample = sample[:p] + extra[i] + sample[p:]
+        body += sample
+        sizes[i] = len(sample)
+        pos = end
+    body += data[pos:mdat_b]
+    if 8 + len(body) >= 1 << 32 or (co_fmt == ">I" and max(new_offsets) >= 1 << 32):
+        raise RuntimeError("segment too large to add telemetry")
+
+    moov = bytearray(data[slice(*top[b"moov"])])
+    moov_base = top[b"moov"][0]
+    struct.pack_into(">%dI" % count, moov, stsz_at - moov_base, *sizes)
+    step = struct.calcsize(co_fmt)
+    for ci, first in enumerate(first_of_chunk):
+        struct.pack_into(co_fmt, moov, co_at - moov_base + ci * step, new_offsets[first])
+
+    # moov keeps its size, so nothing ahead of mdat moves and the new chunk offsets hold
+    out, pos = bytearray(), 0
+    for kind, a, b in _boxes(data, 0, len(data)):
+        if kind == b"moov":
+            out += data[pos:a] + moov
+        elif kind == b"mdat":
+            if a - pos != 8:
+                raise RuntimeError("unexpected MP4 layout from ffmpeg (64-bit mdat)")
+            out += struct.pack(">I4s", 8 + len(body), b"mdat") + body
+        else:
+            out += data[pos:b]
+        pos = b
+    path.write_bytes(bytes(out))
 
 
 # ---------------------------------------------------------------- command line
@@ -740,6 +1033,9 @@ def main(argv=None) -> int:
                     help="one camera (default front), several separated by commas, or all. More "
                          "than one makes a separate video for each, with the camera name added "
                          "to the output name. Cameras: " + ", ".join(CAMERAS))
+    ap.add_argument("--tiled", action="store_true",
+                    help="one video with all six cameras in a 3 x 2 grid (pillars and front on "
+                         "top, repeaters and back below), synced to the front camera")
     ap.add_argument("--max-speed", type=float, default=0.1, metavar="M/S",
                     help="speed that still counts as stationary (default 0.1 m/s, 0.2 mph)")
     ap.add_argument("--min-stop", type=float, default=1.0, metavar="SECONDS",
@@ -753,7 +1049,8 @@ def main(argv=None) -> int:
     ap.add_argument("--include-no-telemetry", action="store_true",
                     help="also keep clips with no telemetry at all, such as Sentry clips. Only "
                          "safe if none were recorded while driving on older firmware")
-    ap.add_argument("--max-height", type=int, metavar="PIXELS", help="downscale, e.g. 1080")
+    ap.add_argument("--max-height", type=int, metavar="PIXELS",
+                    help="downscale, e.g. 1080 (with --tiled, the height of each tile)")
     ap.add_argument("--encoder", default="auto",
                     choices=("auto", "h264_amf", "h264_nvenc", "h264_qsv", "libx264"))
     ap.add_argument("--quality", type=int, default=23, help="lower is better and larger (23)")
@@ -766,6 +1063,9 @@ def main(argv=None) -> int:
         ap.error("not a folder: %s" % args.folder)
     if args.output.suffix.lower() != ".mp4":
         ap.error("the output name must end in .mp4")
+    if args.tiled:
+        if args.camera != ["front"]:
+            ap.error("--tiled always uses all six cameras; leave out --camera")
     outputs = {c: args.output if len(args.camera) == 1 else
                args.output.with_name("%s-%s.mp4" % (args.output.stem, c)) for c in args.camera}
     if not args.dry_run and not args.overwrite:
@@ -792,7 +1092,12 @@ def main(argv=None) -> int:
         if len(args.camera) > 1:
             print("[%s]" % camera)
         try:
-            render(stops, out.resolve(), ffmpeg, args.encoder, args.quality, args.max_height)
+            if args.tiled:
+                render_tiled(stops, out.resolve(), ffmpeg, args.encoder, args.quality,
+                             args.max_height)
+            else:
+                render(stops, out.resolve(), ffmpeg, args.encoder, args.quality,
+                       args.max_height)
         except RuntimeError as e:
             print("\n%s\nIf this is a GPU encoder problem, try --encoder libx264" % e,
                   file=sys.stderr)

@@ -15,6 +15,7 @@ dashcam clips ([teslamotors/dashcam](https://github.com/teslamotors/dashcam); fi
 python tesla_stops.py S:\TeslaCam\RecentClips --dry-run                  # list stops, encode nothing
 python tesla_stops.py S:\TeslaCam\RecentClips -o stops.mp4
 python tesla_stops.py S:\TeslaCam\RecentClips --camera all -o stops.mp4  # stops-front.mp4, stops-back.mp4, ...
+python tesla_stops.py S:\TeslaCam\RecentClips --tiled -o stops.mp4      # all six cameras in one 3 x 2 grid
 python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 ```
 
@@ -22,12 +23,13 @@ python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 |---|---|
 | `-r`, `--recursive` | Search subfolders too |
 | `--camera NAME[,NAME...]` | `front` (default), several cameras, or `all`; one video per camera |
+| `--tiled` | One video with all six cameras in a grid: pillars and front on top, repeaters and back below |
 | `--max-parked MINUTES` | Leave out each parked period lasting this long or longer |
 | `--skip-parked` | Leave out all parked time (same as `--max-parked 0`) |
 | `--max-speed M/S` | Speed that still counts as stopped (default 0.1) |
 | `--min-stop SECONDS` | Ignore shorter stops (default 1) |
 | `--include-no-telemetry` | Also keep clips with no telemetry, e.g. Sentry clips, with the approximate location from `event.json` |
-| `--max-height PIXELS` | Downscale, e.g. 1080 |
+| `--max-height PIXELS` | Downscale, e.g. 1080 (with `--tiled`, the height of each tile) |
 | `--encoder` | `auto` (tries AMD, NVIDIA, Intel, then CPU), or a specific encoder |
 | `--quality` | Lower is better and larger (default 23) |
 | `-y` | Overwrite existing output |
@@ -42,8 +44,23 @@ python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 - The same clip found twice (RecentClips and SavedClips) is used once.
 - Source files are only read, never changed.
 
+## Output
+
+- Every output frame keeps its source frame's timing, and carries that frame's original Tesla SEI
+  telemetry message byte for byte, so Tesla's `sei_extractor.py` and viewer read the output like a
+  dashcam clip. Frames that had no telemetry in the source have none in the output.
+- Tiled videos take their timing and telemetry from the front camera. The other cameras start
+  recording at slightly different moments (the rear cameras about 0.28 s after the front), so each
+  one is lined up by matching its recorded vehicle speed against the front camera's. Minutes where
+  the car didn't change speed reuse the nearest measured offset.
+- Tiled videos are capped at 4096 pixels wide unless `--encoder libx264` is used, since GPU H.264
+  encoders don't go wider. A camera with no recording for a minute shows as a black tile.
+
 ## Limitations
 
-- Each camera's video is made separately, so the six are not frame-synced (cameras start up to ~0.3 s apart).
+- Separate per-camera videos (`--camera all`) are each made on their own and aren't frame-synced;
+  use `--tiled` for synced views.
+- In a tiled video, a rear camera's first picture of each new file is held for about 0.28 s, because
+  the rear cameras don't record the moment between files.
 - A parked period is only measured within the footage in the folder, so a long park cut off at the
   folder's first or last clip can look short.
