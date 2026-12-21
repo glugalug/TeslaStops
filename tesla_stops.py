@@ -851,14 +851,17 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None
                 # between files at all, so its first picture is held until it catches up.
                 at = start + offsets[(id(seg.clip), camera)]
                 delay = max(0.0, -at)
-                j = add_input(path, max(0.0, at), length - delay)
+                # a stop can end before this camera's file even starts; then its first
+                # picture is held for the whole stop, so always read at least that frame
+                need = max(0.0, length - delay) + 0.05
+                j = add_input(path, max(0.0, at), need)
                 tile = "t%d" % layer
                 # the end is held too if the file ends early; the front camera alone decides
                 # where the output ends, so every output frame is a front-camera frame
                 graph.append("[%d:v]setpts=PTS-STARTPTS,trim=duration=%.6f,%s,"
                              "tpad=start_mode=clone:start_duration=%.6f:"
                              "stop_mode=clone:stop_duration=5[%s]"
-                             % (j, length - delay + 0.05, fit, delay, tile))
+                             % (j, need, fit, delay, tile))
                 graph.append("[base%d][%s]overlay=%d:%d:shortest=1[base%d]"
                              % (layer, tile, col * tw, row * th, layer + 1))
                 layer += 1
