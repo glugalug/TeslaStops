@@ -16,12 +16,14 @@ python tesla_stops.py S:\TeslaCam\RecentClips --dry-run                  # list 
 python tesla_stops.py S:\TeslaCam\RecentClips -o stops.mp4
 python tesla_stops.py S:\TeslaCam\RecentClips --camera all -o stops.mp4  # stops-front.mp4, stops-back.mp4, ...
 python tesla_stops.py S:\TeslaCam\RecentClips --tiled -o stops.mp4      # all six cameras in one 3 x 2 grid
+python tesla_stops.py S:\TeslaCam\RecentClips --from "2026-12-18 15:00" --to "2026-12-18 17:30" -o stops.mp4
 python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 ```
 
 | Option | Meaning |
 |---|---|
 | `-r`, `--recursive` | Search subfolders too |
+| `--from WHEN`, `--to WHEN` | Date range, either end optional: `2026-12-18` or `"2026-12-18 15:30"`, in local time as shown in the overlay. A date alone in `--to` includes that whole day |
 | `--camera NAME[,NAME...]` | `front` (default), several cameras, or `all`; one video per camera |
 | `--tiled` | One video with all six cameras in a grid: pillars and front on top, repeaters and back below |
 | `--max-parked MINUTES` | Leave out each parked period lasting this long or longer |
@@ -43,6 +45,9 @@ python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
   names can be off by several seconds.
 - The same clip found twice (RecentClips and SavedClips) is used once.
 - Source files are only read, never changed.
+- A date range cuts to the exact frame. Some clips outside it are still read (never output), going
+  outwards until one shows the car in gear, so a park that crosses the edge of the range is
+  recognised and `--max-parked` measures its full length.
 
 ## Output
 

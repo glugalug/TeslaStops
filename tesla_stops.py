@@ -5,6 +5,7 @@ with time, location and heading burned in.
 
     python tesla_stops.py S:\\TeslaCam\\RecentClips --dry-run     (list the stops, encode nothing)
     python tesla_stops.py S:\\TeslaCam\\RecentClips -o stops.mp4 --camera all
+    python tesla_stops.py S:\\TeslaCam\\RecentClips --from "2026-12-18 15:00" --to 2026-12-19
     python tesla_stops.py S:\\TeslaCam -r -o stops.mp4          (search subfolders too)
 
 Needs Python 3.9+ and ffmpeg (on PATH, or `pip install imageio-ffmpeg`). No other packages.
@@ -34,6 +35,7 @@ GEAR_PARK = 0
 MAX_JOIN_GAP = 3.0      # s; clips closer together than this are one continuous recording
 MAX_SEI_GAP = 1.0       # s; a telemetry dropout this short is bridged if stopped on both sides
 MAX_BLIP = 0.25         # s; a speed blip this short, under twice the limit, doesn't end a stop
+RANGE_MARGIN = timedelta(minutes=3)     # see load_clips
 MP4_EPOCH = datetime(1904, 1, 1, tzinfo=timezone.utc)
 COMPASS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
 
@@ -302,6 +304,7 @@ class Clip:
     offset: Optional[timedelta]             # local - UTC, if the file reveals it
     keep: List[bool] = field(default_factory=list)
     shown: List[Optional[Telemetry]] = field(default_factory=list)
+    used: float = 0.0                       # seconds of the clip inside the date range
 
     @property
     def end(self):
@@ -342,25 +345,39 @@ def nearest_telemetry(info: VideoInfo, donor: VideoInfo) -> List[Optional[Teleme
     return out
 
 
-def load_clips(folder: Path, camera: str, warn, recursive: bool = False) -> List[Clip]:
-    clips, seen, silent = [], set(), set()
+def load_clips(folder: Path, camera: str, warn, recursive: bool = False,
+               since: Optional[datetime] = None, until: Optional[datetime] = None) -> List[Clip]:
+    """Read one camera's clips, in time order.
+
+    With a date range, clips well outside it aren't opened, except as many on each side as it
+    takes to reach one with the car in gear. Those show whether the car was already parked at the
+    edge of the range, and for how long.
+    """
+    files = []
     for path in sorted(folder.rglob("*") if recursive else folder.iterdir()):
         m = CLIP_RE.fullmatch(path.name)
-        if not m or m[2].lower() != camera:
-            continue
+        if m and m[2].lower() == camera:
+            try:
+                files.append((datetime.strptime(m[1], "%Y-%m-%d_%H-%M-%S"), m[1], path))
+            except ValueError as e:
+                warn("skipped %s: %s" % (path, e))
+    files.sort(key=lambda f: f[0])
+
+    clips, seen, silent = [], set(), set()
+
+    def load(local, stem, path) -> Optional[Clip]:
         try:
-            local = datetime.strptime(m[1], "%Y-%m-%d_%H-%M-%S")
             info = read_video(path)
-        except (ClipError, ValueError, OSError) as e:
+        except (ClipError, OSError) as e:
             warn("skipped %s: %s" % (path, e))
-            continue
+            return None
         key = (local, info.created)
         if key in seen:                       # same clip in RecentClips and SavedClips
-            continue
+            return None
         seen.add(key)
         if not any(info.telemetry):
             # every camera normally carries the telemetry; ask one other before giving up
-            sibling = path.with_name("%s-%s.mp4" % (m[1], "back" if camera == "front" else "front"))
+            sibling = path.with_name("%s-%s.mp4" % (stem, "back" if camera == "front" else "front"))
             if sibling not in silent and sibling.exists():
                 try:
                     donor = read_video(sibling)
@@ -376,12 +393,43 @@ def load_clips(folder: Path, camera: str, warn, recursive: bool = False) -> List
             utc, local = info.created, info.created.replace(tzinfo=None) + offset
         else:
             utc = local.astimezone(timezone.utc)
-        clips.append(Clip(path, info, local, utc, offset))
+        clip = Clip(path, info, local, utc, offset)
+        clips.append(clip)
         print("\rReading telemetry: %d clips" % len(clips), end="", file=sys.stderr, flush=True)
+        return clip
+
+    times = [f[0] for f in files]
+    # the margin covers clip length and file names that are a little off
+    first = bisect_left(times, since - RANGE_MARGIN) if since else 0
+    last = bisect_left(times, until + RANGE_MARGIN) if until else len(files)
+    if first < last:
+        for f in files[first:last]:
+            load(*f)
+        for outward in (reversed(files[:first]), files[last:]):
+            for f in outward:
+                clip = load(*f)
+                if clip and any(m and m.gear != GEAR_PARK for m in clip.info.telemetry):
+                    break
     if clips:
         print(file=sys.stderr)
     clips.sort(key=lambda c: c.utc)
     return clips
+
+
+def limit_to_range(clips: List[Clip], since: Optional[datetime],
+                   until: Optional[datetime]) -> List[Clip]:
+    """Drop frames outside the range, by the time shown in the overlay, and clips left empty."""
+    inside = []
+    for clip in clips:
+        pts = clip.info.pts
+        a = bisect_left(pts, (since - clip.local).total_seconds()) if since else 0
+        b = bisect_left(pts, (until - clip.local).total_seconds()) if until else len(pts)
+        if a < b:
+            clip.keep[:a] = [False] * a
+            clip.keep[b:] = [False] * (len(pts) - b)
+            clip.used = (pts[b] if b < len(pts) else clip.info.duration) - pts[a]
+            inside.append(clip)
+    return inside
 
 
 def event_location(clip: Clip) -> Telemetry:
@@ -1023,6 +1071,24 @@ def camera_list(text: str) -> List[str]:
     return list(dict.fromkeys(names))
 
 
+def moment(text: str, end: bool) -> datetime:
+    """Parse a date or date and time. A date alone as the end means through the end of that day."""
+    text = text.strip()
+    try:
+        day = datetime.strptime(text, "%Y-%m-%d")
+        return day + timedelta(days=1) if end else day
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d_%H-%M-%S"):                    # the last is how clips are named
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    raise argparse.ArgumentTypeError(
+        "can't read '%s'; use 2026-12-18 or \"2026-12-18 15:30\"" % text)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="Make one video of only the stationary parts of Tesla dashcam footage, "
@@ -1030,6 +1096,11 @@ def main(argv=None) -> int:
     ap.add_argument("folder", type=Path, help="folder of dashcam clips, e.g. TeslaCam\\RecentClips")
     ap.add_argument("-r", "--recursive", action="store_true",
                     help="search subfolders too, e.g. for all of TeslaCam or SavedClips")
+    ap.add_argument("--from", dest="since", metavar="WHEN", type=lambda t: moment(t, False),
+                    help="start of the date range, in local time as shown in the overlay: "
+                         "2026-12-18 or \"2026-12-18 15:30\"")
+    ap.add_argument("--to", dest="until", metavar="WHEN", type=lambda t: moment(t, True),
+                    help="end of the date range. A date alone includes that whole day")
     ap.add_argument("-o", "--output", type=Path, default=Path("stops.mp4"))
     ap.add_argument("-y", "--overwrite", action="store_true", help="replace an existing output")
     ap.add_argument("--camera", type=camera_list, default=["front"], metavar="NAME[,NAME...]",
@@ -1062,6 +1133,8 @@ def main(argv=None) -> int:
 
     if args.max_parked is not None and not args.max_parked >= 0:
         ap.error("--max-parked can't be negative")
+    if args.since and args.until and args.since >= args.until:
+        ap.error("--from must be earlier than --to")
     if not args.folder.is_dir():
         ap.error("not a folder: %s" % args.folder)
     if args.output.suffix.lower() != ".mp4":
@@ -1112,15 +1185,23 @@ def main(argv=None) -> int:
 def camera_stops(args, camera: str, brief: bool) -> List[List[Segment]]:
     """Find and report one camera's stops; brief leaves out the stop-by-stop list."""
     warnings: List[str] = []
-    clips = load_clips(args.folder, camera, warnings.append, args.recursive)
+    clips = load_clips(args.folder, camera, warnings.append, args.recursive,
+                       args.since, args.until)
     for w in warnings:
         print("warning: " + w, file=sys.stderr)
+    ranged = " in that date range" if args.since or args.until else ""
     if not clips:
         hint = "" if args.recursive else " (add -r to search its subfolders)"
-        print("No readable %s-camera clips found in %s%s" % (camera, args.folder, hint))
+        print("No readable %s-camera clips found in %s%s%s" % (camera, args.folder, ranged, hint))
         return []
     limit = None if args.max_parked is None else args.max_parked * 60
     dropped = mark_stationary(clips, args.max_speed, args.include_no_telemetry, limit)
+    clips = limit_to_range(clips, args.since, args.until)
+    if not clips:
+        print("No %s-camera footage%s" % (camera, ranged))
+        return []
+    ids = {id(c) for c in clips}
+    dropped = [p for p in dropped if any(id(run[0]) in ids for run in p.runs)]
     stops = find_stops(clips, args.min_stop)
 
     silent = [c for c in clips if not any(c.info.telemetry)]
@@ -1137,7 +1218,7 @@ def camera_stops(args, camera: str, brief: bool) -> List[List[Segment]]:
         m = seg.clip.shown[seg.first]
         print("%4d  %s  %8s  %s  %s" % (i, begin.strftime("%Y-%m-%d %H:%M:%S"),
               clock(sum(s.seconds for s in stop)), location_text(m), heading_text(m)))
-    footage = sum(c.info.duration for c in clips)
+    footage = sum(c.used for c in clips)
     kept = sum(s.seconds for stop in stops for s in stop)
     park = sum(b - a for stop in stops for s in stop
                for m, a, b in zip(s.clip.shown[s.first:s.last], s.clip.info.pts[s.first:],
