@@ -17,6 +17,7 @@ python tesla_stops.py S:\TeslaCam\RecentClips -o stops.mp4
 python tesla_stops.py S:\TeslaCam\RecentClips --camera all -o stops.mp4  # stops-front.mp4, stops-back.mp4, ...
 python tesla_stops.py S:\TeslaCam\RecentClips --tiled -o stops.mp4      # all six cameras in one 3 x 2 grid
 python tesla_stops.py S:\TeslaCam\RecentClips --from "2026-12-18 15:00" --to "2026-12-18 17:30" -o stops.mp4
+python tesla_stops.py S:\TeslaCam\RecentClips --parked-only --max-parked 15 --pad 5 -o stops.mp4  # errands, not red lights
 python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 ```
 
@@ -26,8 +27,10 @@ python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 | `--from WHEN`, `--to WHEN` | Date range, either end optional: `2026-12-18` or `"2026-12-18 15:30"`, in local time as shown in the overlay. A date alone in `--to` includes that whole day |
 | `--camera NAME[,NAME...]` | `front` (default), several cameras, or `all`; one video per camera |
 | `--tiled` | One video with all six cameras in a grid: pillars and front on top, repeaters and back below |
+| `--pad SECONDS[,SECONDS]` | Also keep footage around each stop: `5` for both sides, `5,2` for 5 s before and 2 s after |
 | `--max-parked MINUTES` | Leave out each parked period lasting this long or longer |
 | `--skip-parked` | Leave out all parked time (same as `--max-parked 0`) |
+| `--parked-only` | Keep only stops where the car was in Park at some point, leaving out red lights and stop signs. Works with `--max-parked` |
 | `--max-speed M/S` | Speed that still counts as stopped (default 0.1) |
 | `--min-stop SECONDS` | Ignore shorter stops (default 1) |
 | `--include-no-telemetry` | Also keep clips with no telemetry, e.g. Sentry clips, with the approximate location from `event.json` |
@@ -48,6 +51,9 @@ python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 - A date range cuts to the exact frame. Some clips outside it are still read (never output), going
   outwards until one shows the car in gear, so a park that crosses the edge of the range is
   recognised and `--max-parked` measures its full length.
+- Padding (`--pad`) continues across clip files, and stops whose padding meets are joined. It ends early
+  at a break in the recording, at the edge of the date range, and at parked time left out by
+  `--max-parked` or `--skip-parked`.
 
 ## Output
 

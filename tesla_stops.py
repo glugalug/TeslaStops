@@ -176,6 +176,7 @@ class VideoInfo:
     pts: List[float]                        # seconds from the first frame, in display order
     duration: float
     telemetry: List[Optional[Telemetry]]    # one entry per frame
+    reordered: bool = False                 # has B-frames
 
 
 def read_video(path: Path) -> VideoInfo:
@@ -270,7 +271,8 @@ def _read_video(fp, file_size, name) -> VideoInfo:
     frames.sort(key=lambda fr: fr[0])
     first = frames[0][0]
     pts = [(p - first) / timescale for p, _ in frames]
-    return VideoInfo(width, height, created, pts, t / timescale, [m for _, m in frames])
+    return VideoInfo(width, height, created, pts, t / timescale, [m for _, m in frames],
+                     any(shift))
 
 
 def _frame_telemetry(fp, offset, size, len_size, name):
@@ -304,6 +306,7 @@ class Clip:
     offset: Optional[timedelta]             # local - UTC, if the file reveals it
     keep: List[bool] = field(default_factory=list)
     shown: List[Optional[Telemetry]] = field(default_factory=list)
+    barred: List[bool] = field(default_factory=list)    # left out on purpose; never padding
     used: float = 0.0                       # seconds of the clip inside the date range
 
     @property
@@ -427,6 +430,8 @@ def limit_to_range(clips: List[Clip], since: Optional[datetime],
         if a < b:
             clip.keep[:a] = [False] * a
             clip.keep[b:] = [False] * (len(pts) - b)
+            clip.barred[:a] = [True] * a
+            clip.barred[b:] = [True] * (len(pts) - b)
             clip.used = (pts[b] if b < len(pts) else clip.info.duration) - pts[a]
             inside.append(clip)
     return inside
@@ -514,7 +519,7 @@ def mark_stationary(clips: List[Clip], max_speed: float, include_missing: bool,
         prev_end = clip.end
         fallback = event_location(clip) if include_missing and not any(tel) else None
         n, i = len(pts), 0
-        clip.keep, clip.shown = [False] * n, list(tel)
+        clip.keep, clip.shown, clip.barred = [False] * n, list(tel), [False] * n
         while i < n:
             if tel[i]:
                 clip.keep[i] = stopped(tel[i])
@@ -558,7 +563,7 @@ def mark_stationary(clips: List[Clip], max_speed: float, include_missing: bool,
         overlap = (covered - clip.utc).total_seconds() if covered else 0
         for k, t in enumerate(clip.info.pts):
             if overlap > MAX_JOIN_GAP and t < overlap:
-                clip.keep[k] = False
+                clip.keep[k], clip.barred[k] = False, True
         covered = max(covered, clip.end) if covered else clip.end
 
     if max_parked is None:
@@ -567,6 +572,7 @@ def mark_stationary(clips: List[Clip], max_speed: float, include_missing: bool,
     for period in dropped:
         for clip, first, last in period.runs:
             clip.keep[first:last + 1] = [False] * (last + 1 - first)
+            clip.barred[first:last + 1] = [True] * (last + 1 - first)
     return dropped
 
 
@@ -592,6 +598,67 @@ def find_stops(clips: List[Clip], min_seconds: float) -> List[List[Segment]]:
                 stops.append([seg])
             i = j + 1
     return [s for s in stops if sum(x.seconds for x in s) >= min_seconds]
+
+
+def drop_unparked_stops(clips: List[Clip]) -> None:
+    """Leave out stops made entirely in gear, such as red lights and stop signs."""
+    for stop in find_stops(clips, 0):
+        if not any(m.gear == GEAR_PARK for s in stop for m in s.clip.shown[s.first:s.last + 1] if m):
+            for s in stop:
+                s.clip.keep[s.first:s.last + 1] = [False] * (s.last + 1 - s.first)
+
+
+def pad_stops(clips: List[Clip], stops: List[List[Segment]], before: float,
+              after: float) -> List[List[Segment]]:
+    """Add up to `before` and `after` seconds of footage around each stop.
+
+    Padding runs on into neighbouring clips, but ends at a break in the recording and at footage
+    that was left out on purpose: long parks, anything outside the date range, and repeats. Stops
+    whose padding meets become one.
+    """
+    if not before and not after:
+        return stops
+    index = {id(c): i for i, c in enumerate(clips)}
+    for clip in clips:
+        clip.keep = [False] * len(clip.keep)
+
+    def extend(clip, k, step, seconds):
+        origin = clip.utc.timestamp() + clip.info.pts[k]
+        while True:
+            k += step
+            if not 0 <= k < len(clip.keep):
+                i = index[id(clip)] + step
+                if not 0 <= i < len(clips):
+                    return
+                early, late = (clip, clips[i]) if step > 0 else (clips[i], clip)
+                if (late.utc - early.end).total_seconds() > MAX_JOIN_GAP:
+                    return
+                clip = clips[i]
+                k = 0 if step > 0 else len(clip.keep) - 1
+            if clip.barred[k]:
+                return
+            if abs(clip.utc.timestamp() + clip.info.pts[k] - origin) > seconds + 1e-4:
+                return
+            clip.keep[k] = True
+
+    for stop in stops:
+        for seg in stop:
+            seg.clip.keep[seg.first:seg.last + 1] = [True] * (seg.last + 1 - seg.first)
+        if before:
+            extend(stop[0].clip, stop[0].first, -1, before)
+        if after:
+            extend(stop[-1].clip, stop[-1].last, 1, after)
+
+    # moving frames can lack telemetry: bridge brief dropouts, otherwise say it's unavailable
+    for clip in clips:
+        known = None
+        for k, m in enumerate(clip.shown):
+            if m:
+                known = k
+            elif clip.keep[k]:
+                recent = known is not None and clip.info.pts[k] - clip.info.pts[known] <= MAX_SEI_GAP
+                clip.shown[k] = clip.shown[known] if recent else Telemetry()
+    return find_stops(clips, 0)
 
 
 # ---------------------------------------------------------------- overlay
@@ -691,6 +758,11 @@ def encoder_args(name: str, quality: int) -> List[str]:
     }[name]
 
 
+# Keep every frame at its own time. Without the finer clock, ffmpeg rounds times to an even frame
+# rate, and the cameras' frames are unevenly spaced (10 to 43 ms is common).
+KEEP_TIMING = ["-fps_mode", "passthrough", "-enc_time_base", "1:90000"]
+
+
 def pick_encoder(ffmpeg, wanted, quality, width, height) -> str:
     """Use the first GPU encoder that really works at this frame size, else the CPU."""
     if wanted != "auto":
@@ -699,10 +771,17 @@ def pick_encoder(ffmpeg, wanted, quality, width, height) -> str:
         test = subprocess.run(
             [ffmpeg, "-v", "error", "-nostdin", "-f", "lavfi", "-i",
              "color=s=%dx%d:r=30:d=0.2" % (width, height), "-pix_fmt", "yuv420p"]
-            + encoder_args(name, quality) + ["-f", "null", "-"], capture_output=True)
+            + KEEP_TIMING + encoder_args(name, quality) + ["-f", "null", "-"], capture_output=True)
         if test.returncode == 0:
             return name
     return "libx264"
+
+
+def input_args(path: Path, info: VideoInfo) -> List[str]:
+    """Tesla's edit list hides the last frame of each clip, so have ffmpeg ignore it. Files with
+    reordered frames need theirs for correct start times (Tesla's have none)."""
+    whole = [] if info.reordered else ["-ignore_editlist", "1"]
+    return whole + ["-i", str(path.resolve())]
 
 
 def run_ffmpeg(cmd, cwd):
@@ -746,8 +825,8 @@ def render(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None:
             name = "%06d.mp4" % n
             run_ffmpeg([ffmpeg, "-v", "error", "-nostdin", "-y",
                         "-ss", "%.6f" % start, "-t", "%.6f" % (length + 0.5),
-                        "-i", str(seg.clip.path.resolve()),
-                        "-map", "0:v:0", "-vf", ",".join(chain), "-fps_mode", "passthrough"]
+                        *input_args(seg.clip.path, info),
+                        "-map", "0:v:0", "-vf", ",".join(chain)] + KEEP_TIMING
                        + encoder_args(encoder, quality)
                        + ["-video_track_timescale", "90000", name], tmp)
             copy_telemetry(Path(tmp, name), seg)
@@ -876,16 +955,16 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None
             Path(tmp, "overlay.ass").write_text(
                 make_ass(seg, width, height, (tw, 0, tw, th)), "utf-8")
 
-            inputs, graph = [], []
+            inputs, graph = [], []          # inputs: one list of arguments per file
 
-            def add_input(path, at, dur):
-                inputs.extend(["-ss", "%.6f" % max(0.0, at), "-t", "%.6f" % (dur + 0.5),
-                               "-i", str(path.resolve())])
-                return len(inputs) // 6 - 1
+            def add_input(path, path_info, at, dur):
+                inputs.append(["-ss", "%.6f" % max(0.0, at), "-t", "%.6f" % (dur + 0.5),
+                               *input_args(path, path_info)])
+                return len(inputs) - 1
 
             fit = ("scale=%d:%d:force_original_aspect_ratio=decrease,"
                    "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1" % (tw, th, tw, th))
-            k = add_input(seg.clip.path, start, length)
+            k = add_input(seg.clip.path, info, start, length)
             graph.append("[%d:v]setpts=PTS-STARTPTS,trim=end=%.6f,%s,pad=%d:%d:%d:0[base0]"
                          % (k, length, fit, width, height, tw))
             layer = 0
@@ -902,7 +981,7 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None
                 # a stop can end before this camera's file even starts; then its first
                 # picture is held for the whole stop, so always read at least that frame
                 need = max(0.0, length - delay) + 0.05
-                j = add_input(path, max(0.0, at), need)
+                j = add_input(path, sib.info(seg.clip, camera), max(0.0, at), need)
                 tile = "t%d" % layer
                 # the end is held too if the file ends early; the front camera alone decides
                 # where the output ends, so every output frame is a front-camera frame
@@ -915,9 +994,9 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None
                 layer += 1
             graph.append("[base%d]ass=overlay.ass,format=yuv420p[out]" % layer)
             name = "%06d.mp4" % n
-            run_ffmpeg([ffmpeg, "-v", "error", "-nostdin", "-y"] + inputs
-                       + ["-filter_complex", ";".join(graph), "-map", "[out]",
-                          "-fps_mode", "passthrough"]
+            run_ffmpeg([ffmpeg, "-v", "error", "-nostdin", "-y"] + sum(inputs, [])
+                       + ["-filter_complex", ";".join(graph), "-map", "[out]"]
+                       + KEEP_TIMING
                        + encoder_args(encoder, quality)
                        + ["-video_track_timescale", "90000", name], tmp)
             copy_telemetry(Path(tmp, name), seg)
@@ -989,8 +1068,10 @@ def copy_telemetry(path: Path, seg: Segment) -> None:
             offsets.append(pos)
             pos += sizes[len(offsets) - 1]
 
-    # output frame -> source frame, by time
+    # output frame -> source frame: by position, or by time if a frame was lost or repeated
     src = seg.clip.info
+    order = sorted(range(count), key=lambda i: dts[i] + shift[i])
+    position = {i: k for k, i in enumerate(order)}
     times = [src.pts[i] for i in range(seg.first, seg.last + 1)]
     zero = min(d + s for d, s in zip(dts, shift))
     files, extra = {}, []
@@ -1000,6 +1081,8 @@ def copy_telemetry(path: Path, seg: Segment) -> None:
             k = bisect_left(times, want)
             if k == len(times) or (k and want - times[k - 1] < times[k] - want):
                 k -= 1
+            if count == len(times):
+                k = position[i]
             meta = src.telemetry[seg.first + k]
             if meta is None or meta.sei is None:
                 extra.append(b"")
@@ -1071,6 +1154,18 @@ def camera_list(text: str) -> List[str]:
     return list(dict.fromkeys(names))
 
 
+def padding(text: str):
+    """Parse "5" (both sides) or "5,2" (before, after)."""
+    try:
+        values = [float(v) for v in text.split(",")]
+    except ValueError:
+        values = []
+    if len(values) not in (1, 2) or not all(0 <= v < math.inf for v in values):
+        raise argparse.ArgumentTypeError(
+            "can't read '%s'; use seconds like 5, or 5,2 for before,after" % text)
+    return values[0], values[-1]
+
+
 def moment(text: str, end: bool) -> datetime:
     """Parse a date or date and time. A date alone as the end means through the end of that day."""
     text = text.strip()
@@ -1114,12 +1209,18 @@ def main(argv=None) -> int:
                     help="speed that still counts as stationary (default 0.1 m/s, 0.2 mph)")
     ap.add_argument("--min-stop", type=float, default=1.0, metavar="SECONDS",
                     help="ignore stops shorter than this (default 1; 0 keeps everything)")
+    ap.add_argument("--pad", type=padding, default=(0.0, 0.0), metavar="SECONDS[,SECONDS]",
+                    help="also keep this much footage before and after each stop, e.g. 5, or 5,2 "
+                         "for 5 before and 2 after. Stops closer together than that are joined")
     park = ap.add_mutually_exclusive_group()
     park.add_argument("--max-parked", type=float, metavar="MINUTES",
                       help="leave out each parked period lasting this long or longer, e.g. 15 "
                            "(default: keep all parked time)")
     park.add_argument("--skip-parked", dest="max_parked", action="store_const", const=0.0,
                       help="leave out all parked time, same as --max-parked 0")
+    ap.add_argument("--parked-only", action="store_true",
+                    help="keep only stops where the car was in Park at some point, leaving out red "
+                         "lights and stop signs. Combine with --max-parked to leave out long parks")
     ap.add_argument("--include-no-telemetry", action="store_true",
                     help="also keep clips with no telemetry at all, such as Sentry clips. Only "
                          "safe if none were recorded while driving on older firmware")
@@ -1133,6 +1234,8 @@ def main(argv=None) -> int:
 
     if args.max_parked is not None and not args.max_parked >= 0:
         ap.error("--max-parked can't be negative")
+    if args.parked_only and args.max_parked == 0:
+        ap.error("--parked-only keeps parked stops and --skip-parked leaves them out; use one")
     if args.since and args.until and args.since >= args.until:
         ap.error("--from must be earlier than --to")
     if not args.folder.is_dir():
@@ -1196,6 +1299,9 @@ def camera_stops(args, camera: str, brief: bool) -> List[List[Segment]]:
         return []
     limit = None if args.max_parked is None else args.max_parked * 60
     dropped = mark_stationary(clips, args.max_speed, args.include_no_telemetry, limit)
+    if args.parked_only:
+        # before the date range is applied, so a stop is judged as a whole
+        drop_unparked_stops(clips)
     clips = limit_to_range(clips, args.since, args.until)
     if not clips:
         print("No %s-camera footage%s" % (camera, ranged))
@@ -1225,6 +1331,10 @@ def camera_stops(args, camera: str, brief: bool) -> List[List[Segment]]:
                                   s.clip.info.pts[s.first + 1:]) if m.gear == GEAR_PARK)
     print("%d stops, %s of %s of footage (%s of it parked)"
           % (len(stops), clock(kept), clock(footage), clock(park)))
+    if stops and any(args.pad):
+        stops = pad_stops(clips, stops, *args.pad)
+        print("with %g s before and %g s after: %d segments, %s" % (
+            *args.pad, len(stops), clock(sum(s.seconds for stop in stops for s in stop))))
     return stops
 
 
