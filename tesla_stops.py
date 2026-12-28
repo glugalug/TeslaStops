@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-tesla_stops.py - build one video from only the stationary parts of Tesla dashcam footage,
-with time, location and heading burned in.
+tesla_stops.py - build one video from only the stationary parts of Tesla dashcam footage, or only
+the hard acceleration, with time, location and heading burned in.
 
     python tesla_stops.py S:\\TeslaCam\\RecentClips --dry-run     (list the stops, encode nothing)
     python tesla_stops.py S:\\TeslaCam\\RecentClips -o stops.mp4 --camera all
     python tesla_stops.py S:\\TeslaCam\\RecentClips --from "2026-12-18 15:00" --to 2026-12-19
+    python tesla_stops.py S:\\TeslaCam\\RecentClips --accel 3 --accel-window 0.6 --pad 3
     python tesla_stops.py S:\\TeslaCam -r -o stops.mp4          (search subfolders too)
 
 Needs Python 3.9+ and ffmpeg (on PATH, or `pip install imageio-ffmpeg`). No other packages.
@@ -23,7 +24,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -54,6 +55,8 @@ class Telemetry:
     lon: Optional[float] = None
     heading: Optional[float] = None  # degrees clockwise from north
     approx: bool = False             # position came from event.json
+    right: float = 0.0               # sideways acceleration, m/s^2 (positive in a right turn)
+    forward: float = 0.0             # m/s^2 (negative when braking)
     sei: Optional[tuple] = field(default=None, compare=False)   # (path, offset, size) of the NAL
 
 
@@ -98,7 +101,10 @@ def decode_sei_metadata(buf: bytes) -> Telemetry:
     return Telemetry(
         speed=f.get(4, 0.0), gear=f.get(2, 0),
         lat=lat if fix else None, lon=lon if fix else None,
-        heading=heading % 360 if fix and math.isfinite(heading) else None)
+        heading=heading % 360 if fix and math.isfinite(heading) else None,
+        # Tesla's x axis points right and y backward, checked against changes in speed and
+        # heading. Gravity is already removed. The vertical axis, z, is mostly bumps: not used.
+        right=f.get(14, 0.0), forward=-f.get(15, 0.0))
 
 
 def parse_sei_nal(nal: bytes) -> Optional[Telemetry]:
@@ -349,12 +355,13 @@ def nearest_telemetry(info: VideoInfo, donor: VideoInfo) -> List[Optional[Teleme
 
 
 def load_clips(folder: Path, camera: str, warn, recursive: bool = False,
-               since: Optional[datetime] = None, until: Optional[datetime] = None) -> List[Clip]:
+               since: Optional[datetime] = None, until: Optional[datetime] = None,
+               park_context: bool = True) -> List[Clip]:
     """Read one camera's clips, in time order.
 
     With a date range, clips well outside it aren't opened, except as many on each side as it
     takes to reach one with the car in gear. Those show whether the car was already parked at the
-    edge of the range, and for how long.
+    edge of the range, and for how long. park_context=False skips those.
     """
     files = []
     for path in sorted(folder.rglob("*") if recursive else folder.iterdir()):
@@ -408,7 +415,7 @@ def load_clips(folder: Path, camera: str, warn, recursive: bool = False,
     if first < last:
         for f in files[first:last]:
             load(*f)
-        for outward in (reversed(files[:first]), files[last:]):
+        for outward in (reversed(files[:first]), files[last:]) if park_context else ():
             for f in outward:
                 clip = load(*f)
                 if clip and any(m and m.gear != GEAR_PARK for m in clip.info.telemetry):
@@ -493,6 +500,17 @@ def parked_periods(clips: List[Clip]) -> List[ParkedPeriod]:
     return periods
 
 
+def drop_repeats(clips: List[Clip]) -> None:
+    """Two differently named clips can cover the same minute; show that time once."""
+    covered = None            # latest moment already covered by an earlier clip
+    for clip in clips:
+        overlap = (covered - clip.utc).total_seconds() if covered else 0
+        for k, t in enumerate(clip.info.pts):
+            if overlap > MAX_JOIN_GAP and t < overlap:
+                clip.keep[k], clip.barred[k] = False, True
+        covered = max(covered, clip.end) if covered else clip.end
+
+
 def mark_stationary(clips: List[Clip], max_speed: float, include_missing: bool,
                     max_parked: Optional[float] = None) -> List[ParkedPeriod]:
     """Fill clip.keep and clip.shown for every frame.
@@ -557,15 +575,7 @@ def mark_stationary(clips: List[Clip], max_speed: float, include_missing: bool,
                 clip.keep[i:j] = [True] * (j - i)
             i = j + 1
 
-    covered = None            # latest moment already covered by an earlier clip
-    for clip in clips:
-        # Two differently named clips can cover the same minute; show that time once.
-        overlap = (covered - clip.utc).total_seconds() if covered else 0
-        for k, t in enumerate(clip.info.pts):
-            if overlap > MAX_JOIN_GAP and t < overlap:
-                clip.keep[k], clip.barred[k] = False, True
-        covered = max(covered, clip.end) if covered else clip.end
-
+    drop_repeats(clips)
     if max_parked is None:
         return []
     dropped = [p for p in parked_periods(clips) if p.end - p.start >= max_parked]
@@ -574,6 +584,100 @@ def mark_stationary(clips: List[Clip], max_speed: float, include_missing: bool,
             clip.keep[first:last + 1] = [False] * (last + 1 - first)
             clip.barred[first:last + 1] = [True] * (last + 1 - first)
     return dropped
+
+
+@dataclass
+class Burst:
+    """A window whose average acceleration is over the threshold."""
+    clip: Clip                              # where the window's first frame is
+    frame: int
+    average: float                          # mean magnitude, m/s^2
+    right: float                            # mean of each direction
+    forward: float
+
+
+def mark_acceleration(clips: List[Clip], threshold: float, window: float) -> List[Burst]:
+    """Keep every frame inside any window whose average acceleration is above the threshold.
+
+    The magnitude combines forward, backward and sideways acceleration. Averages are weighted by
+    time, as frames are unevenly spaced, and windows run on across clip files.
+    """
+    bursts: List[Burst] = []
+
+    def scan(run):
+        """run: (time, clip, frame, telemetry) with no long gaps"""
+        times = [r[0] for r in run]
+        if times[-1] - times[0] < window:
+            return
+        values = [(math.hypot(r[3].right, r[3].forward), r[3].right, r[3].forward) for r in run]
+        total = [(0.0, 0.0, 0.0)]           # integral from the first frame to each frame
+        for i in range(1, len(run)):
+            dt = times[i] - times[i - 1]
+            total.append(tuple(c + (a + b) / 2 * dt
+                               for c, a, b in zip(total[-1], values[i - 1], values[i])))
+
+        def integral(t):
+            i = min(max(bisect_right(times, t) - 1, 0), len(times) - 2)
+            dt, span = t - times[i], times[i + 1] - times[i]
+            return [c + a * dt + (b - a) * dt * dt / (2 * span) if span else c
+                    for c, a, b in zip(total[i], values[i], values[i + 1])]
+
+        starts = [t for t in times if t + window <= times[-1]]
+        starts += [t - window for t in times if t - window >= times[0]]
+        done = 0                            # frames before this are already kept
+        for start in sorted(starts):
+            mean = [(b - a) / window for a, b in zip(integral(start), integral(start + window))]
+            if mean[0] <= threshold:
+                continue
+            first = bisect_left(times, start - 1e-9)
+            last = bisect_right(times, start + window + 1e-9)
+            bursts.append(Burst(run[first][1], run[first][2], *mean))
+            for _, clip, k, _ in run[max(first, done):last]:
+                clip.keep[k] = True
+            done = max(done, last)
+
+    run, prev, base = [], None, 0.0
+    for clip in clips:
+        n = len(clip.info.pts)
+        clip.keep, clip.shown, clip.barred = [False] * n, list(clip.info.telemetry), [False] * n
+        # clip start times are whole seconds, so place a clip that carries straight on from the
+        # one before by that one's length instead
+        if prev and abs((clip.utc - prev.end).total_seconds()) <= MAX_JOIN_GAP:
+            base += prev.info.duration
+        else:
+            if run:
+                scan(run)
+            run, base = [], 0.0
+        for k, (t, m) in enumerate(zip(clip.info.pts, clip.info.telemetry)):
+            if m and math.isfinite(m.right) and math.isfinite(m.forward):
+                if run and base + t - run[-1][0] > MAX_SEI_GAP:
+                    scan(run)
+                    run = []
+                run.append((base + t, clip, k, m))
+        prev = clip
+    if run:
+        scan(run)
+    # include frames without telemetry that fall inside a kept stretch
+    for clip in clips:
+        known = None
+        for k, m in enumerate(clip.info.telemetry):
+            if m:
+                if known is not None and clip.keep[known] and clip.keep[k]:
+                    if clip.info.pts[k] - clip.info.pts[known] <= MAX_SEI_GAP:
+                        clip.keep[known:k] = [True] * (k - known)
+                known = k
+    fill_shown(clips)
+    drop_repeats(clips)
+    return bursts
+
+
+def burst_text(b: Burst) -> str:
+    """Peak average and its main direction."""
+    if abs(b.forward) >= abs(b.right):
+        way = "braking" if b.forward < 0 else "speeding up"
+    else:
+        way = "turning right" if b.right > 0 else "turning left"
+    return "%4.1f m/s2 %s" % (b.average, way)
 
 
 def find_stops(clips: List[Clip], min_seconds: float) -> List[List[Segment]]:
@@ -649,7 +753,12 @@ def pad_stops(clips: List[Clip], stops: List[List[Segment]], before: float,
         if after:
             extend(stop[-1].clip, stop[-1].last, 1, after)
 
-    # moving frames can lack telemetry: bridge brief dropouts, otherwise say it's unavailable
+    fill_shown(clips)
+    return find_stops(clips, 0)
+
+
+def fill_shown(clips: List[Clip]) -> None:
+    """Moving frames can lack telemetry: bridge brief dropouts, otherwise say it's unavailable."""
     for clip in clips:
         known = None
         for k, m in enumerate(clip.shown):
@@ -658,7 +767,6 @@ def pad_stops(clips: List[Clip], stops: List[List[Segment]], before: float,
             elif clip.keep[k]:
                 recent = known is not None and clip.info.pts[k] - clip.info.pts[known] <= MAX_SEI_GAP
                 clip.shown[k] = clip.shown[known] if recent else Telemetry()
-    return find_stops(clips, 0)
 
 
 # ---------------------------------------------------------------- overlay
@@ -687,33 +795,77 @@ def zone_text(offset: Optional[timedelta]) -> str:
     return "  UTC%s%d%s" % ("-" if minutes < 0 else "+", h, ":%02d" % m if m else "")
 
 
-def make_ass(seg: Segment, width: int, height: int, box=None) -> str:
-    """Subtitle script whose text refreshes once per wall-clock second.
+ACCEL_REFRESH = 5           # times a second that the acceleration readout changes
 
-    box = (x, y, w, h) puts the text in the bottom-left of that part of the frame instead.
+
+def accel_texts(seg: Segment) -> List[str]:
+    """The acceleration line for each frame: the average over each 1/ACCEL_REFRESH second."""
+    pts, tel = seg.clip.info.pts, seg.clip.info.telemetry
+    texts, i, held, held_at = [], seg.first, None, 0.0
+    while i <= seg.last:
+        part, j = int(pts[i] * ACCEL_REFRESH), i
+        while j <= seg.last and int(pts[j] * ACCEL_REFRESH) == part:
+            j += 1
+        have = [m for m in tel[i:j] if m]
+        if have:
+            right = sum(m.right for m in have) / len(have)
+            forward = sum(m.forward for m in have) / len(have)
+            held, held_at = "Accel  fwd %s  right %s  total %.1f m/s²" % (
+                signed(forward), signed(right), math.hypot(right, forward)), pts[i]
+        elif held and pts[i] - held_at > MAX_SEI_GAP:
+            held = None
+        texts += [held or "Accel unavailable"] * (j - i)
+        i = j
+    return texts
+
+
+def signed(value: float) -> str:
+    """+1.2 or \u22121.2; a real minus sign is as wide as the plus, so the text doesn't jiggle."""
+    return ("%+.1f" % (round(value, 1) + 0.0)).replace("-", "\u2212")
+
+
+def strip_layout(tile_width: int, tile_height: int, accel: bool):
+    """Text size and height of the strip between the front and back views in --tiled-gap."""
+    size = max(12, round(min(tile_height * 0.045, tile_width / 28)))
+    return size, round(size * (4.4 if accel else 3.2) / 2) * 2
+
+
+def make_ass(seg: Segment, width: int, height: int, box=None, accel=False, strip=0) -> str:
+    """Subtitle script. The text refreshes once per wall-clock second, acceleration more often.
+
+    box = (x, y, w, h) puts the text in the bottom-left of that part of the frame instead. With
+    strip, a text size, it is centred in the box, on fewer lines.
     """
     def stamp(t):
         cs = max(0, round(t * 100))
         return "%d:%02d:%02d.%02d" % (cs // 360000, cs // 6000 % 60, cs // 100 % 60, cs % 100)
 
     clip, pts = seg.clip, seg.clip.info.pts
-    zero, events, last_second = pts[seg.first], [], None
+    zero, events, last = pts[seg.first], [], None
+    accel_lines = accel_texts(seg) if accel else None
     for i in range(seg.first, seg.last + 1):
         now = clip.local + timedelta(seconds=pts[i])
         second = now.replace(microsecond=0)
-        if second == last_second:
+        extra = [accel_lines[i - seg.first]] if accel else []
+        if (second, extra) == last:
             continue
-        last_second = second
+        if last is None or second != last[0]:
+            m = clip.shown[i]
+            when = second.strftime("%Y-%m-%d  %H:%M:%S") + zone_text(clip.offset)
+            where = ([when, location_text(m) + "    " + heading_text(m)] if strip
+                     else [when, location_text(m), heading_text(m)])
+        last = (second, extra)
         # switch halfway between two frames, so rounding to 1/100 s can't pick the wrong one
         start = 0.0 if i == seg.first else (pts[i] + pts[i - 1]) / 2 - zero
-        m = clip.shown[i]
-        events.append((start, r"\N".join((
-            second.strftime("%Y-%m-%d  %H:%M:%S") + zone_text(clip.offset),
-            location_text(m), heading_text(m)))))
+        events.append((start, r"\N".join(where + extra)))
     bx, by, bw, bh = box or (0, 0, width, height)
     size = max(14, round(bh * 0.03))
     pad, margin = round(size * 0.4), round(size * 0.9)
     left, bottom = bx + margin, height - (by + bh) + margin
+    place = ""
+    if strip:
+        size, pad = strip, 0
+        place = r"{\an5\pos(%d,%d)}" % (bx + bw // 2, by + bh // 2)
     lines = [
         "[Script Info]", "ScriptType: v4.00+", "WrapStyle: 2", "ScaledBorderAndShadow: yes",
         "PlayResX: %d" % width, "PlayResY: %d" % height, "",
@@ -727,7 +879,7 @@ def make_ass(seg: Segment, width: int, height: int, box=None) -> str:
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
     ends = [e[0] for e in events[1:]] + [seg.seconds + 1]
     for (start, text), end in zip(events, ends):
-        lines.append("Dialogue: 0,%s,%s,D,,0,0,0,,%s" % (stamp(start), stamp(end), text))
+        lines.append("Dialogue: 0,%s,%s,D,,0,0,0,,%s" % (stamp(start), stamp(end), place + text))
     return "\n".join(lines) + "\n"
 
 
@@ -790,7 +942,7 @@ def run_ffmpeg(cmd, cwd):
         raise RuntimeError("ffmpeg failed:\n" + done.stderr.strip()[-2000:])
 
 
-def render(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None:
+def render(stops, out: Path, ffmpeg, encoder, quality, max_height, accel=False) -> None:
     segments = [s for stop in stops for s in stop]
     clips = list({id(s.clip): s.clip for s in segments}.values())
     width, height = max(((c.info.width, c.info.height) for c in clips), key=lambda d: d[0] * d[1])
@@ -813,7 +965,7 @@ def render(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None:
                    else info.duration + 1)
             length = end - info.pts[seg.first]
             # ffmpeg runs inside tmp, so the filter needs no Windows path escaping
-            Path(tmp, "overlay.ass").write_text(make_ass(seg, width, height), "utf-8")
+            Path(tmp, "overlay.ass").write_text(make_ass(seg, width, height, accel=accel), "utf-8")
             # -t counts loosely, so it only limits decoding; trim makes the exact cut
             chain = ["setpts=PTS-STARTPTS", "trim=end=%.6f" % length]
             if (info.width, info.height) != (width, height):
@@ -904,8 +1056,12 @@ class Siblings:
         return self.cache[key]
 
 
-def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None:
-    """One video with all six cameras in a grid, timed and tagged by the front camera."""
+def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height, accel=False,
+                 gap=False) -> None:
+    """One video with all six cameras in a grid, timed and tagged by the front camera.
+
+    With gap, the front view moves up and the back view down, and the text goes between them.
+    """
     segments = [s for stop in stops for s in stop]
     sib = Siblings()
 
@@ -937,7 +1093,12 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None
     if encoder != "libx264" and 3 * tw > MAX_H264_WIDTH:
         tw, th = MAX_H264_WIDTH / 3, th * MAX_H264_WIDTH / 3 / tw
     tw, th = int(tw) // 2 * 2, int(th) // 2 * 2
-    width, height = 3 * tw, 2 * th
+    strip, space = strip_layout(tw, th, accel) if gap else (0, 0)
+    width, height = 3 * tw, 2 * th + space
+    # the middle column is spread to the full height; the side columns are centred against it
+    spots = {c: (col * tw, row * (th + space) if col == 1 else space // 2 // 2 * 2 + row * th)
+             for c, col, row in TILES}
+    text_box = (tw, th, tw, space) if gap else (tw, 0, tw, th)
     encoder = pick_encoder(ffmpeg, encoder, quality, width, height)
     total, done = sum(s.seconds for s in segments), 0.0
     print("Encoding %dx%d (six %dx%d tiles) with %s" % (width, height, tw, th, encoder))
@@ -953,7 +1114,7 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None
                    else info.duration + 1)
             length = end - info.pts[seg.first]
             Path(tmp, "overlay.ass").write_text(
-                make_ass(seg, width, height, (tw, 0, tw, th)), "utf-8")
+                make_ass(seg, width, height, text_box, accel, strip), "utf-8")
 
             inputs, graph = [], []          # inputs: one list of arguments per file
 
@@ -968,7 +1129,7 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None
             graph.append("[%d:v]setpts=PTS-STARTPTS,trim=end=%.6f,%s,pad=%d:%d:%d:0[base0]"
                          % (k, length, fit, width, height, tw))
             layer = 0
-            for camera, col, row in TILES:
+            for camera, (x, y) in spots.items():
                 if camera == "front":
                     continue
                 path = sib.path(seg.clip, camera)
@@ -990,7 +1151,7 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height) -> None
                              "stop_mode=clone:stop_duration=5[%s]"
                              % (j, need, fit, delay, tile))
                 graph.append("[base%d][%s]overlay=%d:%d:shortest=1[base%d]"
-                             % (layer, tile, col * tw, row * th, layer + 1))
+                             % (layer, tile, x, y, layer + 1))
                 layer += 1
             graph.append("[base%d]ass=overlay.ass,format=yuv420p[out]" % layer)
             name = "%06d.mp4" % n
@@ -1166,6 +1327,16 @@ def padding(text: str):
     return values[0], values[-1]
 
 
+def positive(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if not 0 < value < math.inf:
+        raise argparse.ArgumentTypeError("must be a number above 0, not '%s'" % text)
+    return value
+
+
 def moment(text: str, end: bool) -> datetime:
     """Parse a date or date and time. A date alone as the end means through the end of that day."""
     text = text.strip()
@@ -1186,8 +1357,8 @@ def moment(text: str, end: bool) -> datetime:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        description="Make one video of only the stationary parts of Tesla dashcam footage, "
-                    "with time, location and heading burned in.")
+        description="Make one video of only the stationary parts of Tesla dashcam footage, or "
+                    "only the hard acceleration, with time, location and heading burned in.")
     ap.add_argument("folder", type=Path, help="folder of dashcam clips, e.g. TeslaCam\\RecentClips")
     ap.add_argument("-r", "--recursive", action="store_true",
                     help="search subfolders too, e.g. for all of TeslaCam or SavedClips")
@@ -1196,7 +1367,8 @@ def main(argv=None) -> int:
                          "2026-12-18 or \"2026-12-18 15:30\"")
     ap.add_argument("--to", dest="until", metavar="WHEN", type=lambda t: moment(t, True),
                     help="end of the date range. A date alone includes that whole day")
-    ap.add_argument("-o", "--output", type=Path, default=Path("stops.mp4"))
+    ap.add_argument("-o", "--output", type=Path,
+                    help="default stops.mp4, or accel.mp4 with --accel")
     ap.add_argument("-y", "--overwrite", action="store_true", help="replace an existing output")
     ap.add_argument("--camera", type=camera_list, default=["front"], metavar="NAME[,NAME...]",
                     help="one camera (default front), several separated by commas, or all. More "
@@ -1205,13 +1377,23 @@ def main(argv=None) -> int:
     ap.add_argument("--tiled", action="store_true",
                     help="one video with all six cameras in a 3 x 2 grid (pillars and front on "
                          "top, repeaters and back below), synced to the front camera")
-    ap.add_argument("--max-speed", type=float, default=0.1, metavar="M/S",
+    ap.add_argument("--tiled-gap", action="store_true",
+                    help="like --tiled, but the front view moves up a bit and the back view down, "
+                         "with the text in the space between them instead of over the picture")
+    ap.add_argument("--show-accel", action="store_true",
+                    help="add forward and sideways acceleration to the text on the video")
+    ap.add_argument("--accel", type=positive, metavar="M/S2",
+                    help="instead of stops, keep hard acceleration, braking and cornering: every "
+                         "stretch where the average over --accel-window is above this, e.g. 3")
+    ap.add_argument("--accel-window", type=positive, metavar="SECONDS",
+                    help="length of the sliding window for --accel (default 0.6)")
+    ap.add_argument("--max-speed", type=float, metavar="M/S",
                     help="speed that still counts as stationary (default 0.1 m/s, 0.2 mph)")
-    ap.add_argument("--min-stop", type=float, default=1.0, metavar="SECONDS",
+    ap.add_argument("--min-stop", type=float, metavar="SECONDS",
                     help="ignore stops shorter than this (default 1; 0 keeps everything)")
     ap.add_argument("--pad", type=padding, default=(0.0, 0.0), metavar="SECONDS[,SECONDS]",
-                    help="also keep this much footage before and after each stop, e.g. 5, or 5,2 "
-                         "for 5 before and 2 after. Stops closer together than that are joined")
+                    help="also keep this much footage before and after each stop (or --accel "
+                         "segment), e.g. 5, or 5,2 for 5 before and 2 after. Any closer together than that are joined")
     park = ap.add_mutually_exclusive_group()
     park.add_argument("--max-parked", type=float, metavar="MINUTES",
                       help="leave out each parked period lasting this long or longer, e.g. 15 "
@@ -1232,6 +1414,19 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="list the stops without encoding")
     args = ap.parse_args(argv)
 
+    if args.accel:
+        for name in ("max_speed", "min_stop", "max_parked", "parked_only", "include_no_telemetry"):
+            value = getattr(args, name)
+            if value is not None and value is not False:
+                ap.error("%s is about stops, so it can't be used with --accel" % (
+                    "--max-parked/--skip-parked" if name == "max_parked"
+                    else "--" + name.replace("_", "-")))
+    elif args.accel_window:
+        ap.error("--accel-window needs --accel")
+    args.accel_window = args.accel_window or 0.6
+    args.max_speed = 0.1 if args.max_speed is None else args.max_speed
+    args.min_stop = 1.0 if args.min_stop is None else args.min_stop
+    args.output = args.output or Path("accel.mp4" if args.accel else "stops.mp4")
     if args.max_parked is not None and not args.max_parked >= 0:
         ap.error("--max-parked can't be negative")
     if args.parked_only and args.max_parked == 0:
@@ -1242,6 +1437,7 @@ def main(argv=None) -> int:
         ap.error("not a folder: %s" % args.folder)
     if args.output.suffix.lower() != ".mp4":
         ap.error("the output name must end in .mp4")
+    args.tiled = args.tiled or args.tiled_gap
     if args.tiled:
         if args.camera != ["front"]:
             ap.error("--tiled always uses all six cameras; leave out --camera")
@@ -1273,10 +1469,10 @@ def main(argv=None) -> int:
         try:
             if args.tiled:
                 render_tiled(stops, out.resolve(), ffmpeg, args.encoder, args.quality,
-                             args.max_height)
+                             args.max_height, args.show_accel, args.tiled_gap)
             else:
                 render(stops, out.resolve(), ffmpeg, args.encoder, args.quality,
-                       args.max_height)
+                       args.max_height, args.show_accel)
         except RuntimeError as e:
             print("\n%s\nIf this is a GPU encoder problem, try --encoder libx264" % e,
                   file=sys.stderr)
@@ -1289,7 +1485,7 @@ def camera_stops(args, camera: str, brief: bool) -> List[List[Segment]]:
     """Find and report one camera's stops; brief leaves out the stop-by-stop list."""
     warnings: List[str] = []
     clips = load_clips(args.folder, camera, warnings.append, args.recursive,
-                       args.since, args.until)
+                       args.since, args.until, park_context=not args.accel)
     for w in warnings:
         print("warning: " + w, file=sys.stderr)
     ranged = " in that date range" if args.since or args.until else ""
@@ -1297,6 +1493,8 @@ def camera_stops(args, camera: str, brief: bool) -> List[List[Segment]]:
         hint = "" if args.recursive else " (add -r to search its subfolders)"
         print("No readable %s-camera clips found in %s%s%s" % (camera, args.folder, ranged, hint))
         return []
+    if args.accel:
+        return accel_segments(args, clips, camera, ranged, brief)
     limit = None if args.max_parked is None else args.max_parked * 60
     dropped = mark_stationary(clips, args.max_speed, args.include_no_telemetry, limit)
     if args.parked_only:
@@ -1331,11 +1529,47 @@ def camera_stops(args, camera: str, brief: bool) -> List[List[Segment]]:
                                   s.clip.info.pts[s.first + 1:]) if m.gear == GEAR_PARK)
     print("%d stops, %s of %s of footage (%s of it parked)"
           % (len(stops), clock(kept), clock(footage), clock(park)))
+    return add_padding(args, clips, stops)
+
+
+def add_padding(args, clips, stops):
     if stops and any(args.pad):
         stops = pad_stops(clips, stops, *args.pad)
         print("with %g s before and %g s after: %d segments, %s" % (
             *args.pad, len(stops), clock(sum(s.seconds for stop in stops for s in stop))))
     return stops
+
+
+def accel_segments(args, clips, camera: str, ranged: str, brief: bool) -> List[List[Segment]]:
+    """Find and report the hard-acceleration segments for --accel."""
+    bursts = mark_acceleration(clips, args.accel, args.accel_window)
+    clips = limit_to_range(clips, args.since, args.until)
+    if not clips:
+        print("No %s-camera footage%s" % (camera, ranged))
+        return []
+    silent = sum(not any(c.info.telemetry) for c in clips)
+    if silent:
+        print("%d of %d clips have no telemetry, so they can't be checked" % (silent, len(clips)))
+    segments = find_stops(clips, 0)
+    best = {}                               # (clip, frame) -> strongest window starting there
+    for b in bursts:
+        key = (id(b.clip), b.frame)
+        if key not in best or b.average > best[key].average:
+            best[key] = b
+    for i, parts in enumerate([] if brief else segments, 1):
+        seg = parts[0]
+        begin = seg.clip.local + timedelta(seconds=seg.clip.info.pts[seg.first])
+        inside = [best[key] for s in parts for k in range(s.first, s.last + 1)
+                  if (key := (id(s.clip), k)) in best]
+        peak = burst_text(max(inside, key=lambda b: b.average)) if inside else ""
+        print("%4d  %s  %5.1f s  %-24s  %s" % (
+            i, begin.strftime("%Y-%m-%d %H:%M:%S"), sum(s.seconds for s in parts), peak,
+            location_text(seg.clip.shown[seg.first])))
+    print("%d segments above %g m/s2 over %g s, %s of %s of footage" % (
+        len(segments), args.accel, args.accel_window,
+        clock(sum(s.seconds for parts in segments for s in parts)),
+        clock(sum(c.used for c in clips))))
+    return add_padding(args, clips, segments)
 
 
 if __name__ == "__main__":

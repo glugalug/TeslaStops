@@ -1,7 +1,7 @@
 # TeslaStops
 
-Builds a video from only the parts of Tesla dashcam footage where the car is stationary, with the
-time, location and heading burned into each frame. It uses the per-frame telemetry Tesla embeds in
+Builds a video from only the parts of Tesla dashcam footage where the car is stationary, or only the
+hard acceleration, braking and cornering, with the time, location and heading burned into each frame. It uses the per-frame telemetry Tesla embeds in
 dashcam clips ([teslamotors/dashcam](https://github.com/teslamotors/dashcam); firmware 2025.44.25+, HW3 or later).
 
 ## Requirements
@@ -18,6 +18,7 @@ python tesla_stops.py S:\TeslaCam\RecentClips --camera all -o stops.mp4  # stops
 python tesla_stops.py S:\TeslaCam\RecentClips --tiled -o stops.mp4      # all six cameras in one 3 x 2 grid
 python tesla_stops.py S:\TeslaCam\RecentClips --from "2026-12-18 15:00" --to "2026-12-18 17:30" -o stops.mp4
 python tesla_stops.py S:\TeslaCam\RecentClips --parked-only --max-parked 15 --pad 5 -o stops.mp4  # errands, not red lights
+python tesla_stops.py S:\TeslaCam\RecentClips --accel 3 --accel-window 0.6 --pad 3 --tiled-gap --show-accel  # writes accel.mp4
 python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 ```
 
@@ -27,7 +28,11 @@ python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 | `--from WHEN`, `--to WHEN` | Date range, either end optional: `2026-12-18` or `"2026-12-18 15:30"`, in local time as shown in the overlay. A date alone in `--to` includes that whole day |
 | `--camera NAME[,NAME...]` | `front` (default), several cameras, or `all`; one video per camera |
 | `--tiled` | One video with all six cameras in a grid: pillars and front on top, repeaters and back below |
-| `--pad SECONDS[,SECONDS]` | Also keep footage around each stop: `5` for both sides, `5,2` for 5 s before and 2 s after |
+| `--tiled-gap` | Like `--tiled`, but with the front view moved up and the back view down, and the text between them |
+| `--show-accel` | Add forward and sideways acceleration to the text on the video |
+| `--accel M/S2` | Instead of stops, keep every stretch where average acceleration is above this, e.g. `3` |
+| `--accel-window SECONDS` | Length of the sliding window for `--accel` (default 0.6) |
+| `--pad SECONDS[,SECONDS]` | Also keep footage around each stop or `--accel` segment: `5` for both sides, `5,2` for 5 s before and 2 s after |
 | `--max-parked MINUTES` | Leave out each parked period lasting this long or longer |
 | `--skip-parked` | Leave out all parked time (same as `--max-parked 0`) |
 | `--parked-only` | Keep only stops where the car was in Park at some point, leaving out red lights and stop signs. Works with `--max-parked` |
@@ -54,6 +59,18 @@ python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 - Padding (`--pad`) continues across clip files, and stops whose padding meets are joined. It ends early
   at a break in the recording, at the edge of the date range, and at parked time left out by
   `--max-parked` or `--skip-parked`.
+
+## How acceleration is measured
+
+- `--accel` slides a window along the footage and keeps every frame inside any window whose
+  time-weighted average acceleration is above the threshold. Windows run on across clip files.
+- The figure is the size of the horizontal acceleration: forward, backward and sideways combined.
+  Tesla's vertical axis is left out, as it mostly shows bumps.
+- Gravity is already removed by the car, but on a slope a little can remain (about 0.5 m/s² seen
+  while parked).
+- `--show-accel` shows forward (negative when braking), right (negative in a left turn) and total,
+  averaged over each fifth of a second.
+- Options about stops, such as `--min-stop` and `--max-parked`, can't be combined with `--accel`.
 
 ## Output
 
