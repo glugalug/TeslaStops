@@ -183,6 +183,7 @@ class VideoInfo:
     duration: float
     telemetry: List[Optional[Telemetry]]    # one entry per frame
     reordered: bool = False                 # has B-frames
+    skip: int = 0                           # opening frames that can't be decoded
 
 
 def read_video(path: Path) -> VideoInfo:
@@ -274,11 +275,16 @@ def _read_video(fp, file_size, name) -> VideoInfo:
     frames = []
     for i in range(n):
         frames.append((dts[i] + shift[i], _frame_telemetry(fp, offsets[i], sizes[i], len_size, name)))
+    # Some clips start mid-stream: nothing before the first keyframe can be decoded.
+    sync = table(b"stss", ">I")
+    key = sync[0][0] - 1 if sync else 0
+    key_time = dts[key] + shift[key] if key < n else 0
+    skip = sum(fr[0] < key_time for fr in frames) if key else 0
     frames.sort(key=lambda fr: fr[0])
     first = frames[0][0]
     pts = [(p - first) / timescale for p, _ in frames]
     return VideoInfo(width, height, created, pts, t / timescale, [m for _, m in frames],
-                     any(shift))
+                     any(shift), skip)
 
 
 def _frame_telemetry(fp, offset, size, len_size, name):
@@ -501,9 +507,13 @@ def parked_periods(clips: List[Clip]) -> List[ParkedPeriod]:
 
 
 def drop_repeats(clips: List[Clip]) -> None:
-    """Two differently named clips can cover the same minute; show that time once."""
+    """Two differently named clips can cover the same minute; show that time once.
+
+    Also drops opening frames that can't be decoded.
+    """
     covered = None            # latest moment already covered by an earlier clip
     for clip in clips:
+        clip.keep[:clip.info.skip] = [False] * clip.info.skip
         overlap = (covered - clip.utc).total_seconds() if covered else 0
         for k, t in enumerate(clip.info.pts):
             if overlap > MAX_JOIN_GAP and t < overlap:
@@ -694,7 +704,7 @@ def find_stops(clips: List[Clip], min_seconds: float) -> List[List[Segment]]:
                 j += 1
             seg = Segment(clip, i, j)
             tail = stops[-1][-1] if stops else None
-            if (tail and tail.clip is not clip and i == 0
+            if (tail and tail.clip is not clip and i <= clip.info.skip
                     and tail.last == len(tail.clip.keep) - 1
                     and (clip.utc - tail.clip.end).total_seconds() <= MAX_JOIN_GAP):
                 stops[-1].append(seg)
@@ -741,6 +751,8 @@ def pad_stops(clips: List[Clip], stops: List[List[Segment]], before: float,
                 k = 0 if step > 0 else len(clip.keep) - 1
             if clip.barred[k]:
                 return
+            if k < clip.info.skip:
+                continue
             if abs(clip.utc.timestamp() + clip.info.pts[k] - origin) > seconds + 1e-4:
                 return
             clip.keep[k] = True
@@ -984,7 +996,7 @@ def render(stops, out: Path, ffmpeg, encoder, quality, max_height, accel=False) 
             copy_telemetry(Path(tmp, name), seg)
             names.append(name)
             done += seg.seconds
-            print("\r  %3d%%  segment %d of %d" % (100 * done / total, n + 1, len(segments)),
+            print("\r  %3d%%  segment %d of %d" % (100 * done / (total or 1), n + 1, len(segments)),
                   end="", flush=True)
         print("\nJoining...")
         Path(tmp, "list.txt").write_text("".join("file '%s'\n" % n for n in names), "ascii")
@@ -1135,21 +1147,25 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height, accel=F
                 path = sib.path(seg.clip, camera)
                 if not path or not sib.info(seg.clip, camera):
                     continue                      # no recording for this camera: black tile
-                # A camera that starts its file later than the front didn't record the moment
-                # between files at all, so its first picture is held until it catches up.
-                at = start + offsets[(id(seg.clip), camera)]
-                delay = max(0.0, -at)
-                # a stop can end before this camera's file even starts; then its first
-                # picture is held for the whole stop, so always read at least that frame
-                need = max(0.0, length - delay) + 0.05
-                j = add_input(path, sib.info(seg.clip, camera), max(0.0, at), need)
+                # Start on the picture that was showing at this moment. A camera that starts its
+                # file later than the front didn't record the time between files at all, so its
+                # first picture is held until it catches up; one that ends sooner has its last
+                # picture held. Either way there is always a picture to read.
+                other = sib.info(seg.clip, camera)
+                at = info.pts[seg.first] + offsets[(id(seg.clip), camera)]
+                f = min(max(bisect_right(other.pts, at) - 1, other.skip), len(other.pts) - 1)
+                delay = other.pts[f] - at             # negative if it was already showing
+                seek = (other.pts[f - 1] + other.pts[f]) / 2 if f else 0.0
+                j = add_input(path, other, seek, max(0.0, length - delay) + 0.05)
                 tile = "t%d" % layer
                 # the end is held too if the file ends early; the front camera alone decides
                 # where the output ends, so every output frame is a front-camera frame
-                graph.append("[%d:v]setpts=PTS-STARTPTS,trim=duration=%.6f,%s,"
-                             "tpad=start_mode=clone:start_duration=%.6f:"
-                             "stop_mode=clone:stop_duration=5[%s]"
-                             % (j, need, fit, delay, tile))
+                # tpad must come first: from ffmpeg 7 it does nothing after setpts, which drops
+                # the frame rate. The start is held by delaying every frame but the first.
+                # Times never go below zero or repeat, even when that camera had already ended.
+                graph.append("[%d:v]tpad=stop=-1:stop_mode=clone,"
+                             "setpts='if(eq(N,0),0,max(N,PTS-STARTPTS+%.6f/TB))',%s[%s]"
+                             % (j, delay, fit, tile))
                 graph.append("[base%d][%s]overlay=%d:%d:shortest=1[base%d]"
                              % (layer, tile, x, y, layer + 1))
                 layer += 1
@@ -1163,13 +1179,43 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height, accel=F
             copy_telemetry(Path(tmp, name), seg)
             names.append(name)
             done += seg.seconds
-            print("\r  %3d%%  segment %d of %d" % (100 * done / total, n + 1, len(segments)),
+            print("\r  %3d%%  segment %d of %d" % (100 * done / (total or 1), n + 1, len(segments)),
                   end="", flush=True)
         print("\nJoining...")
         Path(tmp, "list.txt").write_text("".join("file '%s'\n" % n for n in names), "ascii")
         run_ffmpeg([ffmpeg, "-v", "error", "-nostdin", "-y", "-f", "concat", "-i", "list.txt",
                     "-c", "copy", "-movflags", "+faststart", "joined.mp4"], tmp)
         os.replace(Path(tmp, "joined.mp4"), out)
+
+
+def expand_sample_sizes(data: bytes) -> bytes:
+    """Give an MP4 a frame size table with one entry per frame.
+
+    ffmpeg writes a single shared size when all frames are equally big, which is always so for a
+    segment of one frame. Adding telemetry changes the sizes, so each frame needs its own.
+    """
+    path = (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsz")
+    spans = [_child(data, (0, len(data)), *path[:i + 1]) for i in range(len(path))]
+    a, b = spans[-1]
+    fixed, count = struct.unpack_from(">II", data, a + 4)
+    if not fixed:
+        return data
+    mdat = _child(data, (0, len(data)), b"mdat")
+    if not mdat:
+        raise RuntimeError("unexpected MP4 layout from ffmpeg (no video data)")
+    out = bytearray(data)
+    if mdat[0] > spans[0][0]:               # the video follows the index, so it moves along
+        for name, fmt in ((b"stco", ">I"), (b"co64", ">Q")):
+            table = _child(data, spans[-2], name)
+            if table:
+                for i in range(struct.unpack_from(">I", data, table[0] + 4)[0]):
+                    at = table[0] + 8 + i * struct.calcsize(fmt)
+                    struct.pack_into(fmt, out, at, struct.unpack_from(fmt, data, at)[0] + 4 * count)
+    for start, end in spans:                # every enclosing box grows by the new table
+        struct.pack_into(">I", out, start - 8, end - start + 8 + 4 * count)
+    struct.pack_into(">I", out, a + 4, 0)
+    out[a + 12:b] = struct.pack(">%dI" % count, *[fixed] * count)
+    return bytes(out)
 
 
 def copy_telemetry(path: Path, seg: Segment) -> None:
@@ -1179,7 +1225,7 @@ def copy_telemetry(path: Path, seg: Segment) -> None:
     (speed, gear, GPS, steering, pedals, acceleration, frame_seq_no...) is kept. Frames that had
     no telemetry in the source get none.
     """
-    data = path.read_bytes()
+    data = expand_sample_sizes(path.read_bytes())
     top = {kind: (a, b) for kind, a, b in _boxes(data, 0, len(data))}
     if b"moov" not in top or b"mdat" not in top:
         raise RuntimeError("unexpected MP4 layout from ffmpeg")
@@ -1200,9 +1246,7 @@ def copy_telemetry(path: Path, seg: Segment) -> None:
                              for i in range(n)]
 
     a, _ = _child(data, stbl, b"stsz")
-    fixed, count = struct.unpack_from(">II", data, a + 4)
-    if fixed:
-        raise RuntimeError("unexpected MP4 layout from ffmpeg (fixed sample size)")
+    count = struct.unpack_from(">I", data, a + 8)[0]
     stsz_at = a + 12
     sizes = list(struct.unpack_from(">%dI" % count, data, stsz_at))
     co_at, co = table(b"stco", ">I")

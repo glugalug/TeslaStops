@@ -90,5 +90,7 @@ python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
   use `--tiled` for synced views.
 - In a tiled video, a rear camera's first picture of each new file is held for about 0.28 s, because
   the rear cameras don't record the moment between files.
+- Some Tesla clips start mid-stream, and their first half second or so can't be decoded. Those frames are
+  left out, or in a tiled video that camera's first readable picture is held.
 - A parked period is only measured within the footage in the folder, so a long park cut off at the
   folder's first or last clip can look short.
