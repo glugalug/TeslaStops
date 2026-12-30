@@ -1,7 +1,7 @@
 # TeslaStops
 
 Builds a video from only the parts of Tesla dashcam footage where the car is stationary, or only the
-hard acceleration, braking and cornering, with the time, location and heading burned into each frame. It uses the per-frame telemetry Tesla embeds in
+hard acceleration, braking and cornering, with the speed (mph), time, location and heading burned into each frame. It uses the per-frame telemetry Tesla embeds in
 dashcam clips ([teslamotors/dashcam](https://github.com/teslamotors/dashcam); firmware 2025.44.25+, HW3 or later).
 
 ## Requirements
@@ -77,6 +77,7 @@ python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
 
 ## Output
 
+- The speed in the text updates five times a second. It shows `-- mph` where no telemetry was recorded.
 - Every output frame keeps its source frame's timing, and carries that frame's original Tesla SEI
   telemetry message byte for byte, so Tesla's `sei_extractor.py` and viewer read the output like a
   dashcam clip. Frames that had no telemetry in the source have none in the output.

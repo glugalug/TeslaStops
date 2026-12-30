@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 tesla_stops.py - build one video from only the stationary parts of Tesla dashcam footage, or only
-the hard acceleration, with time, location and heading burned in.
+the hard acceleration, with speed, time, location and heading burned in.
 
     python tesla_stops.py S:\\TeslaCam\\RecentClips --dry-run     (list the stops, encode nothing)
     python tesla_stops.py S:\\TeslaCam\\RecentClips -o stops.mp4 --camera all
@@ -801,6 +801,12 @@ def heading_text(m: Telemetry) -> str:
     return "Heading %03d° %s" % (round(m.heading) % 360, COMPASS[round(m.heading / 45) % 8])
 
 
+def speed_text(m: Telemetry) -> str:
+    if m.sei is None or not math.isfinite(m.speed):     # no recorded telemetry behind it
+        return "-- mph"
+    return "%d mph" % round(abs(m.speed) * 3600 / 1609.344)
+
+
 def zone_text(offset: Optional[timedelta]) -> str:
     if offset is None:
         return ""
@@ -809,11 +815,11 @@ def zone_text(offset: Optional[timedelta]) -> str:
     return "  UTC%s%d%s" % ("-" if minutes < 0 else "+", h, ":%02d" % m if m else "")
 
 
-ACCEL_REFRESH = 5           # times a second that the acceleration readout changes
+FAST_REFRESH = 5           # times a second that speed and acceleration can change
 
 
 def accel_texts(seg: Segment, threshold: Optional[float] = None) -> List[str]:
-    """The acceleration line for each frame: the average over each 1/ACCEL_REFRESH second.
+    """The acceleration line for each frame: the average over each 1/FAST_REFRESH second.
 
     With a threshold, frames in a stretch found by --accel get the total in red, along with any
     single direction that is over the threshold by itself.
@@ -831,8 +837,8 @@ def accel_texts(seg: Segment, threshold: Optional[float] = None) -> List[str]:
             highlight("%.1f" % total, red))
 
     while i <= seg.last:
-        part, j = int(pts[i] * ACCEL_REFRESH), i
-        while j <= seg.last and int(pts[j] * ACCEL_REFRESH) == part:
+        part, j = int(pts[i] * FAST_REFRESH), i
+        while j <= seg.last and int(pts[j] * FAST_REFRESH) == part:
             j += 1
         have = [m for m in tel[i:j] if m]
         if have:
@@ -864,7 +870,8 @@ def strip_layout(tile_width: int, tile_height: int, accel: bool):
 
 def make_ass(seg: Segment, width: int, height: int, box=None, accel=False, strip=0,
              threshold=None) -> str:
-    """Subtitle script. The text refreshes once per wall-clock second, acceleration more often.
+    """Subtitle script. The text refreshes once per wall-clock second, but speed and
+    acceleration FAST_REFRESH times a second.
 
     box = (x, y, w, h) puts the text in the bottom-left of that part of the frame instead. With
     strip, a text size, it is centred in the box, on fewer lines.
@@ -874,20 +881,23 @@ def make_ass(seg: Segment, width: int, height: int, box=None, accel=False, strip
         return "%d:%02d:%02d.%02d" % (cs // 360000, cs // 6000 % 60, cs // 100 % 60, cs % 100)
 
     clip, pts = seg.clip, seg.clip.info.pts
-    zero, events, last = pts[seg.first], [], None
+    zero, events, last, part = pts[seg.first], [], None, None
     accel_lines = accel_texts(seg, threshold) if accel else None
     for i in range(seg.first, seg.last + 1):
         now = clip.local + timedelta(seconds=pts[i])
         second = now.replace(microsecond=0)
+        if part != int(pts[i] * FAST_REFRESH):
+            part, speed = int(pts[i] * FAST_REFRESH), speed_text(clip.shown[i])
         extra = [accel_lines[i - seg.first]] if accel else []
-        if (second, extra) == last:
+        if (second, speed, extra) == last:
             continue
         if last is None or second != last[0]:
             m = clip.shown[i]
             when = second.strftime("%Y-%m-%d  %H:%M:%S") + zone_text(clip.offset)
-            where = ([when, location_text(m) + "    " + heading_text(m)] if strip
-                     else [when, location_text(m), heading_text(m)])
-        last = (second, extra)
+            place_now, heading = location_text(m), heading_text(m)
+        where = ([when + "    " + speed, place_now + "    " + heading] if strip
+                 else [when, place_now, heading + "    " + speed])
+        last = (second, speed, extra)
         # switch halfway between two frames, so rounding to 1/100 s can't pick the wrong one
         start = 0.0 if i == seg.first else (pts[i] + pts[i - 1]) / 2 - zero
         events.append((start, r"\N".join(where + extra)))
@@ -1424,7 +1434,7 @@ def moment(text: str, end: bool) -> datetime:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="Make one video of only the stationary parts of Tesla dashcam footage, or "
-                    "only the hard acceleration, with time, location and heading burned in.")
+                    "only the hard acceleration, with speed, time, location and heading burned in.")
     ap.add_argument("folder", type=Path, help="folder of dashcam clips, e.g. TeslaCam\\RecentClips")
     ap.add_argument("-r", "--recursive", action="store_true",
                     help="search subfolders too, e.g. for all of TeslaCam or SavedClips")
