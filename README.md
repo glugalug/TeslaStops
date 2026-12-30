@@ -70,6 +70,9 @@ python tesla_stops.py S:\TeslaCam -r --max-parked 15 -o stops.mp4
   while parked).
 - `--show-accel` shows forward (negative when braking), right (negative in a left turn) and total,
   averaged over each fifth of a second.
+- With `--accel`, the total turns red on the frames inside a window over the threshold, along with any
+  single direction that is over it by itself. Footage added by `--pad` stays white. The total shown can
+  briefly read below the threshold while red, as the test uses the average over the whole window.
 - Options about stops, such as `--min-stop` and `--max-parked`, can't be combined with `--accel`.
 
 ## Output

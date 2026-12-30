@@ -319,6 +319,7 @@ class Clip:
     keep: List[bool] = field(default_factory=list)
     shown: List[Optional[Telemetry]] = field(default_factory=list)
     barred: List[bool] = field(default_factory=list)    # left out on purpose; never padding
+    hot: List[bool] = field(default_factory=list)       # over the --accel threshold
     used: float = 0.0                       # seconds of the clip inside the date range
 
     @property
@@ -676,6 +677,7 @@ def mark_acceleration(clips: List[Clip], threshold: float, window: float) -> Lis
                     if clip.info.pts[k] - clip.info.pts[known] <= MAX_SEI_GAP:
                         clip.keep[known:k] = [True] * (k - known)
                 known = k
+        clip.hot = list(clip.keep)
     fill_shown(clips)
     drop_repeats(clips)
     return bursts
@@ -810,10 +812,24 @@ def zone_text(offset: Optional[timedelta]) -> str:
 ACCEL_REFRESH = 5           # times a second that the acceleration readout changes
 
 
-def accel_texts(seg: Segment) -> List[str]:
-    """The acceleration line for each frame: the average over each 1/ACCEL_REFRESH second."""
-    pts, tel = seg.clip.info.pts, seg.clip.info.telemetry
+def accel_texts(seg: Segment, threshold: Optional[float] = None) -> List[str]:
+    """The acceleration line for each frame: the average over each 1/ACCEL_REFRESH second.
+
+    With a threshold, frames in a stretch found by --accel get the total in red, along with any
+    single direction that is over the threshold by itself.
+    """
+    pts, tel, hot = seg.clip.info.pts, seg.clip.info.telemetry, seg.clip.hot
     texts, i, held, held_at = [], seg.first, None, 0.0
+
+    def line(values, red):
+        if values is None:
+            return "Accel unavailable"
+        forward, right, total = values
+        return "Accel  fwd %s  right %s  total %s m/s²" % (
+            highlight(signed(forward), red and abs(forward) > threshold),
+            highlight(signed(right), red and abs(right) > threshold),
+            highlight("%.1f" % total, red))
+
     while i <= seg.last:
         part, j = int(pts[i] * ACCEL_REFRESH), i
         while j <= seg.last and int(pts[j] * ACCEL_REFRESH) == part:
@@ -822,13 +838,17 @@ def accel_texts(seg: Segment) -> List[str]:
         if have:
             right = sum(m.right for m in have) / len(have)
             forward = sum(m.forward for m in have) / len(have)
-            held, held_at = "Accel  fwd %s  right %s  total %.1f m/s²" % (
-                signed(forward), signed(right), math.hypot(right, forward)), pts[i]
+            held, held_at = (forward, right, math.hypot(right, forward)), pts[i]
         elif held and pts[i] - held_at > MAX_SEI_GAP:
             held = None
-        texts += [held or "Accel unavailable"] * (j - i)
+        texts += [line(held, bool(threshold and hot and hot[k])) for k in range(i, j)]
         i = j
     return texts
+
+
+def highlight(text: str, on: bool) -> str:
+    """Bright red and bold, as subtitle markup."""
+    return r"{\b1\c&H0000FF&}%s{\r}" % text if on else text
 
 
 def signed(value: float) -> str:
@@ -842,7 +862,8 @@ def strip_layout(tile_width: int, tile_height: int, accel: bool):
     return size, round(size * (4.4 if accel else 3.2) / 2) * 2
 
 
-def make_ass(seg: Segment, width: int, height: int, box=None, accel=False, strip=0) -> str:
+def make_ass(seg: Segment, width: int, height: int, box=None, accel=False, strip=0,
+             threshold=None) -> str:
     """Subtitle script. The text refreshes once per wall-clock second, acceleration more often.
 
     box = (x, y, w, h) puts the text in the bottom-left of that part of the frame instead. With
@@ -854,7 +875,7 @@ def make_ass(seg: Segment, width: int, height: int, box=None, accel=False, strip
 
     clip, pts = seg.clip, seg.clip.info.pts
     zero, events, last = pts[seg.first], [], None
-    accel_lines = accel_texts(seg) if accel else None
+    accel_lines = accel_texts(seg, threshold) if accel else None
     for i in range(seg.first, seg.last + 1):
         now = clip.local + timedelta(seconds=pts[i])
         second = now.replace(microsecond=0)
@@ -954,7 +975,8 @@ def run_ffmpeg(cmd, cwd):
         raise RuntimeError("ffmpeg failed:\n" + done.stderr.strip()[-2000:])
 
 
-def render(stops, out: Path, ffmpeg, encoder, quality, max_height, accel=False) -> None:
+def render(stops, out: Path, ffmpeg, encoder, quality, max_height, accel=False,
+           threshold=None) -> None:
     segments = [s for stop in stops for s in stop]
     clips = list({id(s.clip): s.clip for s in segments}.values())
     width, height = max(((c.info.width, c.info.height) for c in clips), key=lambda d: d[0] * d[1])
@@ -977,7 +999,7 @@ def render(stops, out: Path, ffmpeg, encoder, quality, max_height, accel=False) 
                    else info.duration + 1)
             length = end - info.pts[seg.first]
             # ffmpeg runs inside tmp, so the filter needs no Windows path escaping
-            Path(tmp, "overlay.ass").write_text(make_ass(seg, width, height, accel=accel), "utf-8")
+            Path(tmp, "overlay.ass").write_text(make_ass(seg, width, height, accel=accel, threshold=threshold), "utf-8")
             # -t counts loosely, so it only limits decoding; trim makes the exact cut
             chain = ["setpts=PTS-STARTPTS", "trim=end=%.6f" % length]
             if (info.width, info.height) != (width, height):
@@ -1069,7 +1091,7 @@ class Siblings:
 
 
 def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height, accel=False,
-                 gap=False) -> None:
+                 gap=False, threshold=None) -> None:
     """One video with all six cameras in a grid, timed and tagged by the front camera.
 
     With gap, the front view moves up and the back view down, and the text goes between them.
@@ -1126,7 +1148,7 @@ def render_tiled(stops, out: Path, ffmpeg, encoder, quality, max_height, accel=F
                    else info.duration + 1)
             length = end - info.pts[seg.first]
             Path(tmp, "overlay.ass").write_text(
-                make_ass(seg, width, height, text_box, accel, strip), "utf-8")
+                make_ass(seg, width, height, text_box, accel, strip, threshold), "utf-8")
 
             inputs, graph = [], []          # inputs: one list of arguments per file
 
@@ -1425,7 +1447,8 @@ def main(argv=None) -> int:
                     help="like --tiled, but the front view moves up a bit and the back view down, "
                          "with the text in the space between them instead of over the picture")
     ap.add_argument("--show-accel", action="store_true",
-                    help="add forward and sideways acceleration to the text on the video")
+                    help="add forward and sideways acceleration to the text on the video. With "
+                         "--accel, it turns red while over the threshold")
     ap.add_argument("--accel", type=positive, metavar="M/S2",
                     help="instead of stops, keep hard acceleration, braking and cornering: every "
                          "stretch where the average over --accel-window is above this, e.g. 3")
@@ -1513,10 +1536,10 @@ def main(argv=None) -> int:
         try:
             if args.tiled:
                 render_tiled(stops, out.resolve(), ffmpeg, args.encoder, args.quality,
-                             args.max_height, args.show_accel, args.tiled_gap)
+                             args.max_height, args.show_accel, args.tiled_gap, args.accel)
             else:
                 render(stops, out.resolve(), ffmpeg, args.encoder, args.quality,
-                       args.max_height, args.show_accel)
+                       args.max_height, args.show_accel, args.accel)
         except RuntimeError as e:
             print("\n%s\nIf this is a GPU encoder problem, try --encoder libx264" % e,
                   file=sys.stderr)
